@@ -2008,6 +2008,8 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 	});
 	registry.add("GetFileAttributesExW", 3, [&, resolve, missing, file_of](ApiCall &call) {
 		const auto name = call.wide(call[0]);
+		if (call.alone && !paths.resolves_alone(name))
+			throw ApiNeedsTurn{};
 		if (call.u32(1) != 0) {
 			call.fail(87);
 			return;
@@ -2398,6 +2400,8 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			if (separator(name.back()) && !text.ends_with(u'\\'))
 				text.push_back(u'\\');
 		} else {
+			if (call.alone && !paths.resolves_alone(name))
+				throw ApiNeedsTurn{};
 			text = paths.full(name);
 		}
 		if (text.empty()) {

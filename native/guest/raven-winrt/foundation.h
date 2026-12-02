@@ -219,6 +219,7 @@ typedef struct __x_ABI_CWindows_CStorage_CStreams_CIInputStream __x_ABI_CWindows
 typedef struct __x_ABI_CWindows_CStorage_CStreams_CIOutputStream __x_ABI_CWindows_CStorage_CStreams_CIOutputStream;
 #endif
 
+#ifndef __windows_storage_streams_h__
 typedef enum __x_ABI_CWindows_CStorage_CStreams_CInputStreamOptions {
     InputStreamOptions_None = 0,
     InputStreamOptions_Partial = 1,
@@ -229,13 +230,16 @@ typedef enum __x_ABI_CWindows_CStorage_CStreams_CUnicodeEncoding {
     UnicodeEncoding_Utf16LE = 1,
     UnicodeEncoding_Utf16BE = 2
 } __x_ABI_CWindows_CStorage_CStreams_CUnicodeEncoding;
+#endif
 
+#ifndef __windows_foundation_h__
 typedef struct __x_ABI_CWindows_CFoundation_CDateTime {
     INT64 UniversalTime;
 } __x_ABI_CWindows_CFoundation_CDateTime;
 typedef struct __x_ABI_CWindows_CFoundation_CTimeSpan {
     INT64 Duration;
 } __x_ABI_CWindows_CFoundation_CTimeSpan;
+#endif
 
 #ifndef ____FIAsyncOperationCompletedHandler_1_boolean_INTERFACE_DEFINED__
 #define ____FIAsyncOperationCompletedHandler_1_boolean_INTERFACE_DEFINED__

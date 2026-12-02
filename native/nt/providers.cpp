@@ -150,6 +150,17 @@ const std::vector<FastStub> &fast_stubs()
 		{"DecodePointer", {0x48, 0x89, 0xc8, 0xc3}},
 		{"EncodeSystemPointer", {0x48, 0x89, 0xc8, 0xc3}},
 		{"DecodeSystemPointer", {0x48, 0x89, 0xc8, 0xc3}},
+		// rdtscp; mov eax, ecx; and eax, 0xfff; ret (Linux IA32_TSC_AUX holds (node << 12) | cpu_id)
+		{"GetCurrentProcessorNumber", {0x0f, 0x01, 0xf9, 0x89, 0xc8, 0x25, 0xff, 0x0f, 0x00, 0x00, 0xc3}},
+		// test rcx, rcx; jz +21; mov r8, rcx; rdtscp; mov word [r8], 0; mov byte [r8+2], cl; mov byte [r8+3], 0; ret
+		{"GetCurrentProcessorNumberEx", {0x48, 0x85, 0xc9, 0x74, 0x15, 0x49, 0x89, 0xc8, 0x0f, 0x01, 0xf9,
+			0x66, 0x41, 0xc7, 0x00, 0x00, 0x00, 0x41, 0x88, 0x48, 0x02, 0x41, 0xc6, 0x40, 0x03, 0x00, 0xc3}},
+		// mov rax, gs:[0x1478]; mov [rcx], rax; mov rax, gs:[0x08]; mov [rdx], rax; xor eax, eax; ret
+		{"GetCurrentThreadStackLimits", {0x65, 0x48, 0x8b, 0x04, 0x25, 0x78, 0x14, 0x00, 0x00, 0x48, 0x89, 0x01,
+			0x65, 0x48, 0x8b, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89, 0x02, 0x31, 0xc0, 0xc3}},
+		// test rcx, rcx; jz +13; mov qword [rcx], 10000000; mov eax, 1; ret; xor eax, eax; ret
+		{"QueryPerformanceFrequency", {0x48, 0x85, 0xc9, 0x74, 0x0d, 0x48, 0xc7, 0x01, 0x80, 0x96, 0x98, 0x00,
+			0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x31, 0xc0, 0xc3}},
 		// Singly linked lists keep the served layout: the head in the first word, the depth in the low 16 bits of the second
 		// and a sequence above it that every change advances, so a 16-byte compare and exchange updates both at once.
 		// test cl,15; jnz slow; push rbx; mov r9,rcx; mov r8,rdx; mov rax,[r9]; mov rdx,[r9+8]
@@ -204,7 +215,7 @@ static bool vulkan_beside_api(std::string_view name)
 static bool served_api(std::string_view module, std::string_view name)
 {
 	if (module == "kernel32.dll" || module == "kernelbase.dll")
-		return name == "QueryPerformanceCounter" || name == "QueryPerformanceFrequency" || name == "QueryUnbiasedInterruptTime" ||
+		return name == "QueryPerformanceCounter" || name == "QueryUnbiasedInterruptTime" ||
 			name == "QueryUnbiasedInterruptTimePrecise" || name == "WakeConditionVariable" ||
 			name == "WakeAllConditionVariable" || name == "ReleaseSemaphore" || name == "ReleaseMutex" || name == "CreateSemaphoreExW" ||
 			name == "WaitForSingleObject" || name == "WaitForSingleObjectEx" || name == "WaitForMultipleObjects" ||
@@ -328,7 +339,9 @@ static std::optional<WindowCall> window_call(std::string_view name, std::span<co
 static bool beside_api(std::string_view module, std::string_view name)
 {
 	// The state of an event is under the object's own lock.
-	if (module == "ntdll.dll" && name == "NtQueryEvent")
+	if (module == "ntdll.dll" && (name == "NtQueryEvent" || name == "RtlQueryEnvironmentVariable"))
+		return true;
+	if ((module == "ole32.dll" || module == "combase.dll") && name == "CoCreateGuid")
 		return true;
 	if (module == "user32.dll")
 		return desktop_beside_api(name) || name == "FillRect" || name == "FrameRect";
@@ -341,9 +354,12 @@ static bool beside_api(std::string_view module, std::string_view name)
 	// tables (see VulkanBridge::dispatch_beside).
 	if (module == "vulkan-1.dll")
 		return !vulkan_inprocess_requested() && (name.starts_with("vkCmd") || vulkan_beside_api(name));
-	static constexpr std::array<std::string_view, 13> files{"ReadFile", "WriteFile", "SetFilePointer", "SetFilePointerEx", "GetFileSize",
+	static constexpr std::array<std::string_view, 28> files{"ReadFile", "WriteFile", "SetFilePointer", "SetFilePointerEx", "GetFileSize",
 		"GetFileSizeEx", "VirtualQuery", "VirtualAlloc", "VirtualFree", "VirtualProtect", "CreateEventW", "CloseHandle",
-		"GetFileAttributesW"};
+		"GetFileAttributesW", "GetFileAttributesExW", "GetFullPathNameW", "SetErrorMode", "GetErrorMode",
+		"FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToLocalFileTime", "LocalFileTimeToFileTime",
+		"DosDateTimeToFileTime", "FileTimeToDosDateTime", "GetTickCount", "GetTickCount64",
+		"GlobalMemoryStatusEx", "GlobalMemoryStatus", "GetEnvironmentVariableW"};
 	if ((module == "kernel32.dll" || module == "kernelbase.dll") && std::find(files.begin(), files.end(), name) != files.end())
 		return true;
 	// Reading the clocks needs nothing of the runtime either, and a game's threads time their frames with them many times over.
@@ -1577,7 +1593,7 @@ static const std::vector<uint8_t> *block_prelude(std::string_view module, std::s
 		add({"user32.dll"}, {"GetFocus"}, focus_prelude);
 		add({"user32.dll"}, {"GetForegroundWindow"}, foreground_prelude);
 		add({"user32.dll"}, {"GetCursorPos"}, cursor_position_prelude);
-		add({"user32.dll"}, {"DefWindowProcW"}, default_procedure_prelude);
+		add({"user32.dll"}, {"DefWindowProcW", "DefWindowProcA"}, default_procedure_prelude);
 		add({"user32.dll"}, {"GetMenuItemCount"}, menu_count_prelude);
 		add({"user32.dll"}, {"GetSubMenu"}, menu_submenu_prelude);
 		add({"user32.dll"}, {"GetMenuItemID"}, menu_id_prelude);
@@ -3057,7 +3073,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			// A call that reaches no window or drawing is answered without the desktop lock, as one beside the turn is: the process's
 			// own state (its environment, modules, resources, memory, objects and heaps) and the runtime's registry, whose handlers reach
 			// the desktop only through the kernel's hooks, which take the lock themselves (see ApiRegistry::set_desktop).
-			const bool graphics_call = api_name.starts_with("vk"), kernel_call = api_registry.kernel(api_name);
+			const bool graphics_call = api_name.starts_with("vk") || api_name.starts_with("raven_vulkan_"), kernel_call = api_registry.kernel(api_name);
 			const bool own_first = !graphics_call && !kernel_call && !desktop_api.has(api_name);
 			const bool own_call = own_first && api_registry.has(api_name) && !api_registry.desktop(api_name);
 			std::optional<DesktopScope> desktop_scope;
@@ -3244,7 +3260,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	object_api.set_threads(&threads);
 	windows.set_message_wait([&threads](std::function<bool()> ready,std::chrono::steady_clock::time_point until) {
 		HostWait waiting;
-		threads.block(std::move(ready), until, false, false, true);
+		threads.block([ready = std::move(ready)] { const DesktopScope desktop_scope; return ready(); }, until, false, false, true);
 	});
 	windows.set_input_taken([&threads] { threads.took_input(); });
 	windows.set_idle_sources([&threads](std::chrono::steady_clock::time_point limit) { return threads.idle_until(limit); },
@@ -3933,7 +3949,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		const ServedThreadScope thread_scope(environment, process.serving_teb());
 		api_in_progress = found->second.c_str();
 		// A Vulkan call leaves the desktop alone, as in the trap path.
-		const bool graphics_call = found->second.starts_with("vk"), kernel_call = api_registry.kernel(found->second);
+		const bool graphics_call = found->second.starts_with("vk") || found->second.starts_with("raven_vulkan_"), kernel_call = api_registry.kernel(found->second);
 		const bool own_call = !desktop_api.has(found->second) && api_registry.has(found->second) && !api_registry.desktop(found->second);
 		std::optional<DesktopScope> desktop_scope;
 		std::optional<WindowCallScope> window_scope;

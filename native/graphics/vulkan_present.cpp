@@ -45,6 +45,7 @@ struct VulkanPresenter::Shown {
 	VkFilter filter = VK_FILTER_NEAREST;
 	// A window another process owns: the buffer each image is read back into, and the pixels that process shows.
 	bool foreign = false;
+	bool superseded = false;
 	VkBuffer readback = VK_NULL_HANDLE;
 	VkDeviceMemory readback_memory = VK_NULL_HANDLE;
 	void *mapped = nullptr;
@@ -233,6 +234,12 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 		forget(*item);
 		return refused("images or commands not made");
 	}
+	for (auto &[other_id, other] : shown)
+		if (other->window == item->window) {
+			other->superseded = true;
+			if (other->swapchain || other->surface)
+				close_target(*other);
+		}
 	shown.emplace(next, std::move(item));
 	return next++;
 }
@@ -241,10 +248,15 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 // it, a present that waits for the screen, and as large as the surface is or, where it lets the swap chain say, as the guest's images.
 bool VulkanPresenter::open_target(Shown &item)
 {
+	if (item.superseded)
+		return false;
 	if (item.swapchain)
 		return true;
 	if (!windows.create || (windows.shown && !windows.shown(item.window)))
 		return false;
+	for (auto &[other_id, other] : shown)
+		if (other.get() != &item && other->window == item.window && (other->swapchain || other->surface))
+			close_target(*other);
 	const auto host = windows.create(item.window);
 	if (!host)
 		return false;
@@ -370,11 +382,11 @@ VkResult VulkanPresenter::present(Shown &item, uint32_t image, int sync)
 		slot.busy = false;
 	}
 	uint32_t target = 0;
-	VkResult acquired = open_target(item) ? vkAcquireNextImageKHR(device, item.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &target)
+	VkResult acquired = open_target(item) ? vkAcquireNextImageKHR(device, item.swapchain, 200000000ULL, slot.acquired, VK_NULL_HANDLE, &target)
 		: VK_ERROR_SURFACE_LOST_KHR;
 	if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
 		close_target(item);
-		acquired = open_target(item) ? vkAcquireNextImageKHR(device, item.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &target)
+		acquired = open_target(item) ? vkAcquireNextImageKHR(device, item.swapchain, 200000000ULL, slot.acquired, VK_NULL_HANDLE, &target)
 			: VK_ERROR_SURFACE_LOST_KHR;
 	}
 	// Nothing shows the frame: the guest's work it waits for is the guest's own to wait for. The blits before it are done as it returns,

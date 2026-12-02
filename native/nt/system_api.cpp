@@ -1757,6 +1757,13 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		}
 		call.ret(1);
 	});
+	registry.add("VerifyVersionInfoA", 3, [verify_version](ApiCall &call) {
+		if (!verify_version(call, false)) {
+			call.fail(1150);
+			return;
+		}
+		call.ret(1);
+	});
 	// The native form answers STATUS_REVISION_MISMATCH where the Win32 one fails with ERROR_OLD_WIN_VERSION.
 	registry.add("RtlVerifyVersionInfo", 3, [verify_version](ApiCall &call) { call.ret(verify_version(call, true) ? 0 : 0xc0000059U); });
 	// kernel32's memory exports: moving, filling and clearing a block of the program's memory.
@@ -2102,9 +2109,136 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		if (call[2]) call.store_pointer(call[2], handle);
 		call.ret(1);
 	});
+	const auto ldr_get_dll_handle = [&](ApiCall &call, uint64_t unicode_str_addr, uint64_t out_handle_addr) {
+		uint64_t handle = 0;
+		if (!unicode_str_addr) {
+			handle = context.entry.loaded.base();
+		} else {
+			const bool is64 = call.pointer_width() == 8;
+			const uint16_t len_bytes = call.load<uint16_t>(unicode_str_addr);
+			const uint64_t buf_addr = is64 ? call.load<uint64_t>(unicode_str_addr + 8) : call.load<uint32_t>(unicode_str_addr + 4);
+			auto name = buf_addr ? to_utf8(call.wide(buf_addr, len_bytes / 2)) : std::string();
+			if (const auto slash = name.find_last_of("/\\"); slash != name.npos)
+				name = name.substr(slash + 1);
+			for (auto &character : name)
+				character = char(std::tolower(static_cast<unsigned char>(character)));
+			if (!name.empty() && name.back() == '.')
+				name.pop_back();
+			else if (!name.empty() && name.find('.') == name.npos)
+				name += ".dll";
+			if (const auto host = apiset_host(name); !host.empty())
+				name = host;
+			if (const auto found = modules.all().find(name); found != modules.all().end())
+				handle = found->second->loaded.base();
+		}
+		if (!handle) {
+			if (out_handle_addr) call.store_pointer(out_handle_addr, 0);
+			call.ret(0xc0000135U); // STATUS_DLL_NOT_FOUND
+			return;
+		}
+		if (out_handle_addr) call.store_pointer(out_handle_addr, handle);
+		call.ret(0);
+	};
+	registry.add("LdrGetDllHandle", 4, [ldr_get_dll_handle](ApiCall &call) {
+		ldr_get_dll_handle(call, call[2], call[3]);
+	});
+	registry.add("LdrGetDllHandleEx", 5, [ldr_get_dll_handle](ApiCall &call) {
+		ldr_get_dll_handle(call, call[3], call[4]);
+	});
+	const auto ldr_get_proc = [&](ApiCall &call, uint64_t base, uint64_t ansi_str_addr, uint32_t ordinal, uint64_t out_addr) {
+		const auto found = std::find_if(modules.all().begin(), modules.all().end(), [&](const auto &item) {
+			return item.second->loaded.base() == base;
+		});
+		if (found == modules.all().end()) {
+			if (out_addr) call.store_pointer(out_addr, 0);
+			call.ret(0xc0000135U);
+			return;
+		}
+		std::string symbol;
+		bool by_ordinal = (ansi_str_addr == 0);
+		if (!by_ordinal) {
+			const bool is64 = call.pointer_width() == 8;
+			const uint16_t len = call.load<uint16_t>(ansi_str_addr);
+			const uint64_t buf = is64 ? call.load<uint64_t>(ansi_str_addr + 8) : call.load<uint32_t>(ansi_str_addr + 4);
+			if (buf && len) {
+				const auto bytes = call.read(buf, len);
+				symbol.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+			}
+		}
+		try {
+			const uint64_t resolved = modules.resolve({found->first, symbol, uint16_t(by_ordinal ? ordinal : 0), by_ordinal, 0});
+			if (out_addr) call.store_pointer(out_addr, resolved);
+			call.ret(0);
+		} catch (const std::runtime_error &) {
+			if (out_addr) call.store_pointer(out_addr, 0);
+			call.ret(0xc0000139U); // STATUS_ENTRYPOINT_NOT_FOUND
+		}
+	};
+	registry.add("LdrGetProcedureAddress", 4, [ldr_get_proc](ApiCall &call) {
+		ldr_get_proc(call, call[0], call[1], call.u32(2), call[3]);
+	});
+	registry.add("LdrGetProcedureAddressEx", 5, [ldr_get_proc](ApiCall &call) {
+		ldr_get_proc(call, call[0], call[1], call.u32(2), call[3]);
+	});
+	registry.add("LdrFindEntryForAddress", 2, [](ApiCall &call) {
+		if (!call[1]) {
+			call.ret(0xc000000dU);
+			return;
+		}
+		const uint64_t target = call[0];
+		const uint64_t peb = call.environment.peb();
+		const bool is64 = call.pointer_width() == 8;
+		const uint64_t ldr = peb ? (is64 ? call.load<uint64_t>(peb + 0x18) : call.load<uint32_t>(peb + 0x0c)) : 0;
+		if (ldr) {
+			const uint64_t head = ldr + (is64 ? 0x10 : 0x0c);
+			uint64_t cur = is64 ? call.load<uint64_t>(head) : call.load<uint32_t>(head);
+			for (int i = 0; i < 4096 && cur && cur != head; ++i) {
+				const uint64_t base = is64 ? call.load<uint64_t>(cur + 0x30) : call.load<uint32_t>(cur + 0x18);
+				const uint32_t size = call.load<uint32_t>(cur + (is64 ? 0x40 : 0x20));
+				if (base && target >= base && target < base + size) {
+					call.store_pointer(call[1], cur);
+					call.ret(0);
+					return;
+				}
+				cur = is64 ? call.load<uint64_t>(cur) : call.load<uint32_t>(cur);
+			}
+		}
+		call.store_pointer(call[1], 0);
+		call.ret(0xc0000135U);
+	});
+	registry.add("LdrAddRefDll", 2, [](ApiCall &call) { call.ret(0); });
+	registry.add("RtlGetCurrentPeb", 0, [](ApiCall &call) {
+		call.ret(call.environment.peb());
+	});
+	registry.add("RtlGetProcessHeaps", 2, [](ApiCall &call) {
+		const uint64_t peb = call.environment.peb();
+		const bool is64 = call.pointer_width() == 8;
+		const uint64_t heap = peb ? (is64 ? call.load<uint64_t>(peb + 0x30) : call.load<uint32_t>(peb + 0x18)) : 0;
+		const uint32_t count = call.u32(0);
+		if (count >= 1 && call[1] && heap)
+			call.store_pointer(call[1], heap);
+		call.ret(heap ? 1 : 0);
+	});
+	registry.add("SetWindowThemeAttribute", 4, [](ApiCall &call) { call.ret(0); });
+	registry.add("GetRestrictedErrorInfo", 1, [](ApiCall &call) {
+		if (call[0]) call.store_pointer(call[0], 0);
+		call.ret(1); // S_FALSE (no restricted error info)
+	});
+	registry.add("SetRestrictedErrorInfo", 1, [](ApiCall &call) { call.ret(0); });
+	registry.add("RoOriginateError", 2, [](ApiCall &call) { call.ret(1); });
+	registry.add("RoTransformError", 3, [](ApiCall &call) { call.ret(1); });
+	registry.add("RoGetApartmentIdentifier", 1, [](ApiCall &call) {
+		if (call[0]) call.store<uint64_t>(call[0], 1);
+		call.ret(0);
+	});
+	registry.add("PropVariantClear", 1, [](ApiCall &call) {
+		if (call[0]) call.write(call[0], std::vector<uint8_t>(24, 0));
+		call.ret(0);
+	});
 
 	// Environment variables live in the host process; names compare case-insensitively like Windows.
 	struct Variables {
+		std::mutex lock;
 		std::map<std::u16string, std::pair<std::u16string, std::u16string>> values;
 	};
 	auto variables = std::make_shared<Variables>();
@@ -2150,10 +2284,12 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		}
 	}
 	paths.set_search_path([variables] {
+		std::lock_guard guard(variables->lock);
 		const auto found = variables->values.find(u"PATH");
 		return found == variables->values.end() ? std::u16string() : found->second.second;
 	});
 	context.environment_block = [variables]() {
+		std::lock_guard guard(variables->lock);
 		std::u16string block;
 		for (const auto &[key, entry] : variables->values) {
 			block += entry.first + u"=" + entry.second;
@@ -2168,15 +2304,64 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		return name;
 	};
 	registry.add("GetEnvironmentVariableW", 3, [variables, key_of](ApiCall &call) {
-		const auto found = variables->values.find(key_of(call.wide(call[0])));
-		if (found == variables->values.end()) {
-			call.fail(203);
-			return;
+		const auto key = key_of(call.wide(call[0]));
+		std::u16string value;
+		{
+			std::lock_guard guard(variables->lock);
+			const auto found = variables->values.find(key);
+			if (found == variables->values.end()) {
+				call.fail(203);
+				return;
+			}
+			value = found->second.second;
 		}
-		const auto &value = found->second.second;
 		const size_t capacity = call.u32(2);
 		call.put_wide(call[1], value, capacity);
 		call.ret(capacity > value.size() ? value.size() : value.size() + 1);
+	});
+	registry.add("RtlQueryEnvironmentVariable", 6, [variables, key_of](ApiCall &call) {
+		const auto write_size = [&](uint64_t addr, uint64_t value) {
+			if (!addr) return;
+			if (call.pointer_width() == 8) call.store<uint64_t>(addr, value);
+			else call.store<uint32_t>(addr, uint32_t(value));
+		};
+		if (!call[1] || !call[5]) {
+			call.ret(0xc000000dU);
+			return;
+		}
+		const size_t name_len = size_t(call[2]);
+		const auto key = key_of(call.wide(call[1], name_len));
+		std::u16string value;
+		{
+			std::lock_guard guard(variables->lock);
+			const auto found = variables->values.find(key);
+			if (found == variables->values.end()) {
+				write_size(call[5], 0);
+				call.ret(0xc0000100U); // STATUS_VARIABLE_NOT_FOUND
+				return;
+			}
+			value = found->second.second;
+		}
+		const size_t value_len = size_t(call[4]);
+		if (value_len < value.size() || (value.size() > 0 && !call[3])) {
+			write_size(call[5], value.size() + 1);
+			call.ret(0xc0000023U); // STATUS_BUFFER_TOO_SMALL
+			return;
+		}
+		if (call[3]) {
+			if (value_len > value.size()) {
+				call.put_wide(call[3], value, value_len);
+			} else if (!value.empty()) {
+				std::vector<uint8_t> raw(value.size() * 2);
+				for (size_t i = 0; i < value.size(); ++i) {
+					raw[i * 2] = uint8_t(value[i] & 0xff);
+					raw[i * 2 + 1] = uint8_t((value[i] >> 8) & 0xff);
+				}
+				call.write(call[3], raw);
+			}
+		}
+		write_size(call[5], value.size());
+		call.ret(0);
 	});
 	registry.add("SetEnvironmentVariableW", 2, [variables, key_of](ApiCall &call) {
 		const auto name = call.wide(call[0]);
@@ -2185,34 +2370,40 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 			call.fail(87);
 			return;
 		}
+		const auto key = key_of(name);
+		const auto val = call[1] ? std::optional(call.wide(call[1])) : std::nullopt;
+		std::lock_guard guard(variables->lock);
 		// Removing a variable that is not set succeeds: Rust's standard library, for one, removes variables without looking first and
 		// stops when that fails.
-		if (!call[1]) {
-			variables->values.erase(key_of(name));
+		if (!val) {
+			variables->values.erase(key);
 		} else {
-			variables->values[key_of(name)] = {name, call.wide(call[1])};
+			variables->values[key] = {name, *val};
 		}
 		call.ret(1);
 	});
 	registry.add("ExpandEnvironmentStringsW", 3, [variables, key_of](ApiCall &call) {
 		const auto text = call.wide(call[0]);
 		std::u16string result;
-		for (size_t at = 0; at < text.size();) {
-			if (text[at] == u'%') {
-				const auto close = text.find(u'%', at + 1);
-				if (close != text.npos && close > at + 1) {
-					const auto found = variables->values.find(key_of(text.substr(at + 1, close - at - 1)));
-					if (found != variables->values.end()) {
-						result += found->second.second;
-						at = close + 1;
+		{
+			std::lock_guard guard(variables->lock);
+			for (size_t at = 0; at < text.size();) {
+				if (text[at] == u'%') {
+					const auto close = text.find(u'%', at + 1);
+					if (close != text.npos && close > at + 1) {
+						const auto found = variables->values.find(key_of(text.substr(at + 1, close - at - 1)));
+						if (found != variables->values.end()) {
+							result += found->second.second;
+							at = close + 1;
+							continue;
+						}
+						result += text.substr(at, close - at);
+						at = close;
 						continue;
 					}
-					result += text.substr(at, close - at);
-					at = close;
-					continue;
 				}
+				result.push_back(text[at++]);
 			}
-			result.push_back(text[at++]);
 		}
 		const size_t capacity = call.u32(2);
 		call.put_wide(call[1], result, capacity);
@@ -2230,9 +2421,12 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 	});
 	registry.add("GetEnvironmentStringsW", 0, [&, variables](ApiCall &call) {
 		std::u16string block;
-		for (const auto &[key, entry] : variables->values) {
-			block += entry.first + u"=" + entry.second;
-			block.push_back(0);
+		{
+			std::lock_guard guard(variables->lock);
+			for (const auto &[key, entry] : variables->values) {
+				block += entry.first + u"=" + entry.second;
+				block.push_back(0);
+			}
 		}
 		block.push_back(0);
 		const auto address = context.allocator.allocate(block.size() * 2);
@@ -2248,9 +2442,12 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 	// The one user here has no environment apart from the process's own, so a user's block is a copy of it.
 	registry.add("CreateEnvironmentBlock", 3, [&, variables](ApiCall &call) {
 		std::u16string block;
-		for (const auto &[key, entry] : variables->values) {
-			block += entry.first + u"=" + entry.second;
-			block.push_back(0);
+		{
+			std::lock_guard guard(variables->lock);
+			for (const auto &[key, entry] : variables->values) {
+				block += entry.first + u"=" + entry.second;
+				block.push_back(0);
+			}
 		}
 		block.push_back(0);
 		const auto address = context.allocator.allocate(block.size() * 2);

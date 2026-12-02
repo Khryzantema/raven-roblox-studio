@@ -657,6 +657,9 @@ private:
 	// A program that hides the cursor and keeps putting it back inside its window steers by mouse movement alone; the host cannot move
 	// its pointer, so the pointer is held on that window until the cursor shows again.
 	uint64_t warp_lock_window=0;
+	std::chrono::steady_clock::time_point last_warp{};
+	bool warp_latched=false;
+	uint32_t warp_rel_misses=0;
 	void update_warp_lock(bool warped);
 	// Hands the cursor the program shows to the host pointer.
 	void show_cursor();

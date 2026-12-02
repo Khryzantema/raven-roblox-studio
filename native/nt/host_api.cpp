@@ -2656,26 +2656,240 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("WTSUnRegisterSessionNotification", 1, [](ApiCall &call) { call.ret(1); });
 	registry.add("WTSRegisterSessionNotificationEx", 3, [](ApiCall &call) { call.ret(1); });
 	registry.add("WTSUnRegisterSessionNotificationEx", 2, [](ApiCall &call) { call.ret(1); });
-	// The credential store is empty: enumerating and reading find nothing.
-	for (const auto name : {"CredEnumerateW", "CredEnumerateA"})
-		registry.add(name, 4, [](ApiCall &call) {
-			if (!call[2] || !call[3]) {
-				call.fail(87);
+	// Persistent per-prefix Windows Credential Manager store (CredWriteW/CredReadW/CredDeleteW/CredFree/CredEnumerateW).
+	struct StoredCredential {
+		uint32_t flags = 0;
+		uint32_t type = 0;
+		std::u16string target;
+		std::u16string comment;
+		uint64_t last_written = 0;
+		std::vector<uint8_t> blob;
+		uint32_t persist = 0;
+		std::u16string alias;
+		std::u16string user;
+	};
+	struct CredentialStore {
+		std::mutex lock;
+		std::filesystem::path file;
+		std::map<std::pair<uint32_t, std::u16string>, StoredCredential> entries;
+
+		static std::u16string norm(std::u16string s) {
+			for (auto &c : s)
+				if (c >= u'A' && c <= u'Z') c = char16_t(c + (u'a' - u'A'));
+			return s;
+		}
+		void load() {
+			if (file.empty() || !std::filesystem::exists(file)) return;
+			std::ifstream in(file, std::ios::binary);
+			if (!in) return;
+			uint32_t count = 0;
+			in.read(reinterpret_cast<char *>(&count), 4);
+			if (!in || count > 4096) return;
+			auto read_u16 = [&](std::u16string &s) -> bool {
+				uint32_t n = 0;
+				in.read(reinterpret_cast<char *>(&n), 4);
+				if (!in || n > 65536) return false;
+				s.resize(n);
+				if (n) in.read(reinterpret_cast<char *>(s.data()), std::streamsize(n * 2));
+				return bool(in);
+			};
+			for (uint32_t i = 0; i < count; ++i) {
+				StoredCredential c;
+				uint32_t bsz = 0;
+				in.read(reinterpret_cast<char *>(&c.flags), 4);
+				in.read(reinterpret_cast<char *>(&c.type), 4);
+				in.read(reinterpret_cast<char *>(&c.last_written), 8);
+				in.read(reinterpret_cast<char *>(&c.persist), 4);
+				if (!read_u16(c.target) || !read_u16(c.comment) || !read_u16(c.alias) || !read_u16(c.user)) break;
+				in.read(reinterpret_cast<char *>(&bsz), 4);
+				if (!in || bsz > 1048576) break;
+				c.blob.resize(bsz);
+				if (bsz) in.read(reinterpret_cast<char *>(c.blob.data()), std::streamsize(bsz));
+				if (!in) break;
+				entries[{c.type, norm(c.target)}] = std::move(c);
+			}
+		}
+		void save() const {
+			if (file.empty()) return;
+			auto tmp = file;
+			tmp += ".tmp";
+			std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+			if (!out) return;
+			uint32_t count = uint32_t(entries.size());
+			out.write(reinterpret_cast<const char *>(&count), 4);
+			auto write_u16 = [&](const std::u16string &s) {
+				uint32_t n = uint32_t(s.size());
+				out.write(reinterpret_cast<const char *>(&n), 4);
+				if (n) out.write(reinterpret_cast<const char *>(s.data()), std::streamsize(n * 2));
+			};
+			for (const auto &[k, c] : entries) {
+				out.write(reinterpret_cast<const char *>(&c.flags), 4);
+				out.write(reinterpret_cast<const char *>(&c.type), 4);
+				out.write(reinterpret_cast<const char *>(&c.last_written), 8);
+				out.write(reinterpret_cast<const char *>(&c.persist), 4);
+				write_u16(c.target);
+				write_u16(c.comment);
+				write_u16(c.alias);
+				write_u16(c.user);
+				uint32_t bsz = uint32_t(c.blob.size());
+				out.write(reinterpret_cast<const char *>(&bsz), 4);
+				if (bsz) out.write(reinterpret_cast<const char *>(c.blob.data()), std::streamsize(bsz));
+			}
+			out.close();
+			std::error_code ec;
+			std::filesystem::rename(tmp, file, ec);
+		}
+	};
+	auto cred_store = std::make_shared<CredentialStore>();
+	if (const auto root = context.paths.resolve(u"C:\\"); root) {
+		cred_store->file = root->host.parent_path() / "credentials.dat";
+		cred_store->load();
+	}
+	const auto pack_cred_wide = [&context](ApiCall &call, const StoredCredential &c) -> uint64_t {
+		const bool is64 = call.pointer_width() == 8;
+		const size_t rec = is64 ? 0x50 : 0x34;
+		const size_t t_bytes = (c.target.size() + 1) * 2;
+		const size_t cm_bytes = c.comment.empty() ? 0 : (c.comment.size() + 1) * 2;
+		const size_t a_bytes = c.alias.empty() ? 0 : (c.alias.size() + 1) * 2;
+		const size_t u_bytes = c.user.empty() ? 0 : (c.user.size() + 1) * 2;
+		const size_t total = rec + t_bytes + cm_bytes + a_bytes + u_bytes + c.blob.size() + 16;
+		const uint64_t block = context.allocator.allocate(total);
+		call.write(block, std::vector<uint8_t>(total, 0));
+		uint64_t cursor = block + rec;
+		auto put_str = [&](const std::u16string &s) -> uint64_t {
+			if (s.empty()) return 0;
+			const uint64_t p = cursor;
+			call.put_wide(p, s, s.size() + 1);
+			cursor += (s.size() + 1) * 2;
+			return p;
+		};
+		const uint64_t p_target = put_str(c.target);
+		const uint64_t p_comment = put_str(c.comment);
+		const uint64_t p_alias = put_str(c.alias);
+		const uint64_t p_user = put_str(c.user);
+		uint64_t p_blob = 0;
+		if (!c.blob.empty()) {
+			p_blob = cursor;
+			call.write(p_blob, c.blob);
+		}
+		call.store<uint32_t>(block + 0x00, c.flags);
+		call.store<uint32_t>(block + 0x04, c.type);
+		if (is64) {
+			call.store<uint64_t>(block + 0x08, p_target);
+			call.store<uint64_t>(block + 0x10, p_comment);
+			call.store<uint64_t>(block + 0x18, c.last_written);
+			call.store<uint32_t>(block + 0x20, uint32_t(c.blob.size()));
+			call.store<uint64_t>(block + 0x28, p_blob);
+			call.store<uint32_t>(block + 0x30, c.persist);
+			call.store<uint32_t>(block + 0x34, 0);
+			call.store<uint64_t>(block + 0x38, 0);
+			call.store<uint64_t>(block + 0x40, p_alias);
+			call.store<uint64_t>(block + 0x48, p_user);
+		} else {
+			call.store<uint32_t>(block + 0x08, uint32_t(p_target));
+			call.store<uint32_t>(block + 0x0c, uint32_t(p_comment));
+			call.store<uint64_t>(block + 0x10, c.last_written);
+			call.store<uint32_t>(block + 0x18, uint32_t(c.blob.size()));
+			call.store<uint32_t>(block + 0x1c, uint32_t(p_blob));
+			call.store<uint32_t>(block + 0x20, c.persist);
+			call.store<uint32_t>(block + 0x24, 0);
+			call.store<uint32_t>(block + 0x28, 0);
+			call.store<uint32_t>(block + 0x2c, uint32_t(p_alias));
+			call.store<uint32_t>(block + 0x30, uint32_t(p_user));
+		}
+		return block;
+	};
+	for (const bool wide : {true, false}) {
+		registry.add(wide ? "CredWriteW" : "CredWriteA", 2, [cred_store, wide](ApiCall &call) {
+			const uint64_t ptr = call[0];
+			if (!ptr) { call.fail(87); return; }
+			const bool is64 = call.pointer_width() == 8;
+			auto read_str = [&](uint64_t addr) -> std::u16string {
+				if (!addr) return {};
+				return wide ? call.wide(addr, 4096) : widen_ascii(call.narrow(addr, 4096));
+			};
+			StoredCredential c;
+			c.flags = call.load<uint32_t>(ptr + 0x00);
+			c.type = call.load<uint32_t>(ptr + 0x04);
+			uint64_t p_target = 0, p_comment = 0, p_blob = 0, p_alias = 0, p_user = 0;
+			uint32_t bsz = 0;
+			if (is64) {
+				p_target = call.load<uint64_t>(ptr + 0x08);
+				p_comment = call.load<uint64_t>(ptr + 0x10);
+				c.last_written = call.load<uint64_t>(ptr + 0x18);
+				bsz = call.load<uint32_t>(ptr + 0x20);
+				p_blob = call.load<uint64_t>(ptr + 0x28);
+				c.persist = call.load<uint32_t>(ptr + 0x30);
+				p_alias = call.load<uint64_t>(ptr + 0x40);
+				p_user = call.load<uint64_t>(ptr + 0x48);
+			} else {
+				p_target = call.load<uint32_t>(ptr + 0x08);
+				p_comment = call.load<uint32_t>(ptr + 0x0c);
+				c.last_written = call.load<uint64_t>(ptr + 0x10);
+				bsz = call.load<uint32_t>(ptr + 0x18);
+				p_blob = call.load<uint32_t>(ptr + 0x1c);
+				c.persist = call.load<uint32_t>(ptr + 0x20);
+				p_alias = call.load<uint32_t>(ptr + 0x2c);
+				p_user = call.load<uint32_t>(ptr + 0x30);
+			}
+			c.target = read_str(p_target);
+			if (c.target.empty()) { call.fail(87); return; }
+			c.comment = read_str(p_comment);
+			c.alias = read_str(p_alias);
+			c.user = read_str(p_user);
+			if (bsz > 0 && p_blob && bsz <= 1048576)
+				c.blob = call.read(p_blob, bsz);
+			{
+				std::lock_guard guard(cred_store->lock);
+				cred_store->entries[{c.type, CredentialStore::norm(c.target)}] = std::move(c);
+				cred_store->save();
+			}
+			call.ret(1);
+		});
+		registry.add(wide ? "CredReadW" : "CredReadA", 4, [cred_store, pack_cred_wide, wide](ApiCall &call) {
+			if (!call[0] || !call[3]) { call.fail(87); return; }
+			const auto target = wide ? call.wide(call[0], 4096) : widen_ascii(call.narrow(call[0], 4096));
+			const uint32_t type = call.u32(1);
+			StoredCredential found_cred;
+			bool found = false;
+			{
+				std::lock_guard guard(cred_store->lock);
+				auto it = cred_store->entries.find({type, CredentialStore::norm(target)});
+				if (it != cred_store->entries.end()) {
+					found_cred = it->second;
+					found = true;
+				}
+			}
+			if (!found) {
+				call.store_pointer(call[3], 0);
+				call.fail(1168);
 				return;
 			}
+			call.store_pointer(call[3], pack_cred_wide(call, found_cred));
+			call.ret(1);
+		});
+		registry.add(wide ? "CredDeleteW" : "CredDeleteA", 3, [cred_store, wide](ApiCall &call) {
+			if (!call[0]) { call.fail(87); return; }
+			const auto target = wide ? call.wide(call[0], 4096) : widen_ascii(call.narrow(call[0], 4096));
+			const uint32_t type = call.u32(1);
+			std::lock_guard guard(cred_store->lock);
+			if (cred_store->entries.erase({type, CredentialStore::norm(target)}) == 0) {
+				call.fail(1168);
+				return;
+			}
+			cred_store->save();
+			call.ret(1);
+		});
+		registry.add(wide ? "CredEnumerateW" : "CredEnumerateA", 4, [](ApiCall &call) {
+			if (!call[2] || !call[3]) { call.fail(87); return; }
 			call.store<uint32_t>(call[2], 0);
 			call.store_pointer(call[3], 0);
 			call.fail(1168);
 		});
-	for (const auto name : {"CredReadW", "CredReadA"})
-		registry.add(name, 4, [](ApiCall &call) {
-			if (!call[0] || !call[3]) {
-				call.fail(87);
-				return;
-			}
-			call.store_pointer(call[3], 0);
-			call.fail(1168);
-		});
+	}
+	registry.add("CredFree", 1, [&context](ApiCall &call) {
+		if (call[0]) context.allocator.release(call[0]);
+	});
 	// No pointer devices other than the mouse are present.
 	registry.add("RegisterPointerDeviceNotifications", 2, [](ApiCall &call) { call.ret(1); });
 	registry.add("GetPointerDevices", 2, [](ApiCall &call) {
@@ -2704,6 +2918,19 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("WSALookupServiceNextW", 4, [](ApiCall &call) { call.fail(wsa_invalid_handle, UINT64_MAX); });
 	registry.add("WSALookupServiceNextA", 4, [](ApiCall &call) { call.fail(wsa_invalid_handle, UINT64_MAX); });
 	registry.add("WSALookupServiceEnd", 1, [](ApiCall &call) { call.fail(wsa_invalid_handle, UINT64_MAX); });
+	// Windows ICMP echo helpers (iphlpapi.dll): unavailable without raw socket privileges.
+	for (const auto *name : {"IcmpCreateFile", "Icmp6CreateFile"})
+		registry.add(name, 0, [](ApiCall &call) {
+			call.set_last_error(5); // ERROR_ACCESS_DENIED
+			call.ret(call.pointer_width() == 8 ? UINT64_MAX : uint64_t(UINT32_MAX));
+		});
+	registry.add("IcmpCloseHandle", 1, [](ApiCall &call) { call.ret(1); });
+	registry.add("IcmpSendEcho", 8, [](ApiCall &call) { call.fail(11010, 0); });
+	registry.add("IcmpSendEcho2", 11, [](ApiCall &call) { call.fail(11010, 0); });
+	registry.add("IcmpSendEcho2Ex", 12, [](ApiCall &call) { call.fail(11010, 0); });
+	registry.add("Icmp6SendEcho2", 12, [](ApiCall &call) { call.fail(11010, 0); });
+	registry.add("IcmpParseReplies", 2, [](ApiCall &call) { call.fail(11010, 0); });
+	registry.add("Icmp6ParseReplies", 2, [](ApiCall &call) { call.fail(11010, 0); });
 }
 
 }

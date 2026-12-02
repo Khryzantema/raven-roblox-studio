@@ -677,20 +677,67 @@ raven_prelude_default_procedure:
 	shl eax, 0x8
 	cmp rcx, qword ptr [r11 + rax * 1]
 	jne .Ldefault_procedure_slow
-	cmp edx, 0xc000
-	jb .Ldefault_procedure_3b
+	cmp edx, 0x400
+	jb .Ldefault_procedure_below_user
 	cmp edx, 0xffff
 	ja .Ldefault_procedure_slow
+.Ldefault_procedure_zero:
 	xor eax, eax
 	ret
-.Ldefault_procedure_3b:
+.Ldefault_procedure_below_user:
 	lea eax, [rdx - 0x200]
-	cmp eax, 0x8
-	ja .Ldefault_procedure_slow
-	mov r11d, 0x197
+	cmp eax, 0xa
+	ja .Ldefault_procedure_not_mouse
+	mov r11d, 0x7df
 	bt r11d, eax
-	jae .Ldefault_procedure_slow
-	xor eax, eax
+	jc .Ldefault_procedure_zero
+	jmp .Ldefault_procedure_slow
+.Ldefault_procedure_not_mouse:
+	cmp edx, 0xff
+	je .Ldefault_procedure_zero
+	cmp edx, 0x113
+	je .Ldefault_procedure_zero
+	cmp edx, 0x111
+	je .Ldefault_procedure_zero
+	cmp edx, 0x20e
+	je .Ldefault_procedure_zero
+	cmp edx, 0x215
+	je .Ldefault_procedure_zero
+	cmp edx, 0x2a1
+	je .Ldefault_procedure_zero
+	cmp edx, 0x2a3
+	je .Ldefault_procedure_zero
+	lea eax, [rdx - 0x100]
+	cmp eax, 0x5
+	jbe .Ldefault_procedure_zero
+	cmp edx, 0x4e
+	je .Ldefault_procedure_zero
+	cmp edx, 0x46
+	je .Ldefault_procedure_zero
+	cmp edx, 0x24
+	je .Ldefault_procedure_zero
+	cmp edx, 0x7f
+	je .Ldefault_procedure_zero
+	cmp edx, 0x80
+	je .Ldefault_procedure_zero
+	cmp edx, 0x1c
+	je .Ldefault_procedure_zero
+	cmp edx, 0x18
+	je .Ldefault_procedure_zero
+	cmp edx, 0x8
+	je .Ldefault_procedure_zero
+	cmp edx, 0x7
+	je .Ldefault_procedure_zero
+	cmp edx, 0x5
+	je .Ldefault_procedure_zero
+	cmp edx, 0x3
+	je .Ldefault_procedure_zero
+	cmp edx, 0x21
+	je .Ldefault_procedure_one
+	cmp edx, 0x86
+	jne .Ldefault_procedure_slow
+.Ldefault_procedure_one:
+	mov eax, 0x1
 	ret
 .Ldefault_procedure_slow:
 	.byte 0xe9

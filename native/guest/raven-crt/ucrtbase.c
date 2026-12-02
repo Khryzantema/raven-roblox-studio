@@ -656,6 +656,7 @@ CRT void _cexit(void)
 
 CRT void _c_exit(void) {}
 CRT void _exit(int status) { ExitProcess((UINT)status); }
+CRT void _Exit(int status) { ExitProcess((UINT)status); }
 CRT void exit(int status) { _cexit(); ExitProcess((UINT)status); }
 CRT void abort(void) { ExitProcess(3); }
 CRT void __cdecl _assert(const char *expression, const char *file, unsigned line) { ExitProcess(3); }

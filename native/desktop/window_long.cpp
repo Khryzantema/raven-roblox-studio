@@ -357,13 +357,22 @@ void NativeWindows::register_long_api(ApiRegistry &registry)
 		}
 		clip_rect = rect;
 		if (presentation.confine) {
-			if (clip_window && clip_window != window)
+			if (clip_window && clip_window != window) {
 				presentation.confine(clip_window, std::nullopt);
+				if (warp_lock_window == clip_window) {
+					warp_lock_window = 0;
+					warp_latched = false;
+				}
+			}
 			clip_window = window;
-			if (window) {
+			if (window && warp_lock_window != window) {
 				const auto *target = std::as_const(objects).window(window);
 				presentation.confine(window, std::array<int32_t, 4>{(*rect)[0] - target->outer.left, (*rect)[1] - target->outer.top,
 					(*rect)[2] - target->outer.left, (*rect)[3] - target->outer.top});
+			}
+			if (!window) {
+				warp_latched = false;
+				update_warp_lock(false);
 			}
 		}
 		call.ret(1);

@@ -630,10 +630,17 @@ uint32_t NativeWindows::input_thread(const DesktopEvent &event) const
 
 bool NativeWindows::pending_for(uint32_t thread) const
 {
-	return std::any_of(pending_events.begin(),pending_events.end(),[&](const DesktopEvent &event) {
+	bool keyboard_left=false;
+	for (const auto &event : pending_events) {
+		const bool keyboard=event.kind==DesktopEventKind::key || event.kind==DesktopEventKind::modifiers || event.kind==DesktopEventKind::keymap;
 		const auto owning=input_thread(event);
-		return !owning || !thread || owning==thread;
-	});
+		if ((owning && thread && owning!=thread) || (keyboard && keyboard_left)) {
+			keyboard_left=keyboard_left || keyboard;
+			continue;
+		}
+		return true;
+	}
+	return false;
 }
 
 void NativeWindows::deliver_pending()
@@ -668,7 +675,7 @@ static uint32_t event_kinds(const DesktopEvent &event)
 	case DesktopEventKind::key: case DesktopEventKind::modifiers: return 1;
 	case DesktopEventKind::pointer_motion: return 2;
 	case DesktopEventKind::pointer_button: case DesktopEventKind::pointer_wheel: return 4;
-	case DesktopEventKind::pointer_relative: return 0x400;
+	case DesktopEventKind::pointer_relative: return 0x402;
 	case DesktopEventKind::message: return 0x108;
 	case DesktopEventKind::keymap: return 0;
 	default: return 0x40;
@@ -686,6 +693,13 @@ void NativeWindows::collect_input(std::chrono::milliseconds budget)
 			std::erase_if(pending_events,[&](const DesktopEvent &earlier) {
 				return earlier.kind==DesktopEventKind::resize && earlier.window==event.window;
 			});
+		if (event.kind==DesktopEventKind::pointer_relative && !pending_events.empty() &&
+			pending_events.back().kind==DesktopEventKind::pointer_relative && pending_events.back().window==event.window) {
+			pending_events.back().x+=event.x;
+			pending_events.back().y+=event.y;
+			queue_changed(input_thread(event),event_kinds(event));
+			continue;
+		}
 		pending_events.push_back(event);
 		queue_changed(input_thread(event),event_kinds(event));
 	}
@@ -725,8 +739,16 @@ uint32_t NativeWindows::status_bits(uint32_t thread,uint32_t mask,bool clear)
 	if (sent_for(thread)) current|=0x40;
 	const uint32_t foreign=foreign_kinds(thread);
 	current|=foreign;
-	for (const auto &event : pending_events)
-		if (!event_thread(event) || event_thread(event)==thread) current|=event_kinds(event);
+	bool keyboard_left=false;
+	for (const auto &event : pending_events) {
+		const bool keyboard=event.kind==DesktopEventKind::key || event.kind==DesktopEventKind::modifiers || event.kind==DesktopEventKind::keymap;
+		const auto owning=event_thread(event);
+		if ((owning && thread && owning!=thread) || (keyboard && keyboard_left)) {
+			keyboard_left=keyboard_left || keyboard;
+			continue;
+		}
+		current|=event_kinds(event);
+	}
 	auto &state=queues[thread];
 	auto paints=objects.paint_generations(thread);
 	for (const auto &[handle,generation] : paints) {
@@ -899,27 +921,65 @@ void NativeWindows::import_foreign_frames()
 	}
 }
 
+static bool is_blank_cursor(const DesktopObjects &objects,uint64_t handle)
+{
+	if (!handle) return true;
+	if (handle>=desktop_stock_cursor && handle<desktop_stock_cursor+desktop_stock_cursor_count) return false;
+	const auto *icon=objects.icon(handle);
+	if (!icon) return false;
+	const auto &rgba=icon->image.color.rgba;
+	for (size_t i=3;i<rgba.size();i+=4)
+		if (rgba[i]!=0) return false;
+	if (icon->monochrome) {
+		for (size_t i=0;i<rgba.size();i+=4)
+			if (rgba[i]!=0) return false;
+		for (uint8_t x : icon->image.xor_mask)
+			if (x!=0) return false;
+	}
+	return true;
+}
+
 void NativeWindows::update_warp_lock(bool warped)
 {
-	const bool hidden=cursor_count<0;
-	if (warp_lock_window && (!hidden || !std::as_const(objects).window(warp_lock_window) || warp_lock_window!=active)) {
-		if (presentation.confine && clip_window!=warp_lock_window) presentation.confine(warp_lock_window,std::nullopt);
-		warp_lock_window=0;
+	const uint64_t root=active ? objects.window_root(active) : 0;
+	if (warped) {
+		const auto now=std::chrono::steady_clock::now();
+		if (last_warp.time_since_epoch().count() && now-last_warp<std::chrono::milliseconds(400))
+			warp_latched=true;
+		last_warp=now;
+		warp_rel_misses=0;
 	}
-	if (!warped || !hidden || warp_lock_window || !active || !presentation.confine || clip_window==active) return;
-	const auto *window=std::as_const(objects).window(active);
+	const bool clipped=clip_window && clip_window==root;
+	const bool held=(cursor_count<0) || is_blank_cursor(std::as_const(objects),current_cursor) || (mouse_buttons!=0) || clipped || warp_latched;
+	if (warp_lock_window && (!held || !std::as_const(objects).window(warp_lock_window) || warp_lock_window!=root)) {
+		if (presentation.confine) {
+			if (clip_window==warp_lock_window && clip_rect) {
+				if (const auto *target=std::as_const(objects).window(clip_window))
+					presentation.confine(clip_window,std::array<int32_t,4>{(*clip_rect)[0]-target->outer.left,(*clip_rect)[1]-target->outer.top,
+						(*clip_rect)[2]-target->outer.left,(*clip_rect)[3]-target->outer.top});
+			} else {
+				presentation.confine(warp_lock_window,std::nullopt);
+			}
+		}
+		warp_lock_window=0;
+		warp_latched=false;
+		warp_rel_misses=0;
+	}
+	if (!warped || !held || warp_lock_window || !root || !presentation.confine) return;
+	const auto *window=std::as_const(objects).window(root);
 	if (!window || cursor_x<window->outer.left || cursor_x>=window->outer.right || cursor_y<window->outer.top || cursor_y>=window->outer.bottom) return;
 	const int32_t x=cursor_x-window->outer.left,y=cursor_y-window->outer.top;
-	presentation.confine(active,std::array<int32_t,4>{x,y,x+1,y+1});
-	warp_lock_window=active;
+	presentation.confine(root,std::array<int32_t,4>{x,y,x+1,y+1});
+	warp_lock_window=root;
 }
 
 void NativeWindows::show_cursor()
 {
 	if (!presentation.cursor) return;
-	// A cursor that is not a system one (made from a bitmap, or a resource of a module) shows as the arrow.
+	// A cursor that is not a system one (made from a bitmap, or a resource of a module) shows as the arrow,
+	// unless it is completely transparent (e.g. Qt::BlankCursor / Roblox in-game cursor), which hides the host cursor.
 	uint32_t shape=32512;
-	if (cursor_count<0 || !current_cursor) shape=0;
+	if (cursor_count<0 || is_blank_cursor(std::as_const(objects),current_cursor)) shape=0;
 	else if (current_cursor>=desktop_stock_cursor && current_cursor<desktop_stock_cursor+desktop_stock_cursor_count)
 		shape=uint32_t(32512+current_cursor-desktop_stock_cursor);
 	static const bool trace=std::getenv("RAVEN_TRACE_CURSOR")!=nullptr;
@@ -1151,7 +1211,24 @@ void NativeWindows::raw_report(uint64_t target,RawReport report)
 
 void NativeWindows::raw_mouse_input(int64_t dx,int64_t dy,uint32_t button_flags,int16_t wheel)
 {
-	raw_report(raw_mouse.target && std::as_const(objects).window(raw_mouse.target) ? raw_mouse.target : focus,
+	const uint64_t target=raw_mouse.target && std::as_const(objects).window(raw_mouse.target) ? raw_mouse.target : focus;
+	if (!button_flags && !wheel && target && !messages.empty()) {
+		for (auto it=messages.rbegin(); it!=messages.rend(); ++it) {
+			if (it->message==0x200U) continue;
+			if (it->message==0xffU && (it->kinds & 0x400) && it->window==target) {
+				if (const auto rep=raw_reports.find(it->lparam); rep!=raw_reports.end() && rep->second.type==0 && !rep->second.values[2] && !rep->second.values[3]) {
+					rep->second.values[0]=int32_t(std::clamp<int64_t>(int64_t(rep->second.values[0])+dx,INT32_MIN,INT32_MAX));
+					rep->second.values[1]=int32_t(std::clamp<int64_t>(int64_t(rep->second.values[1])+dy,INT32_MIN,INT32_MAX));
+					it->time=message_time();
+					it->x=cursor_x; it->y=cursor_y;
+					queue_changed(it->thread,0x400);
+					return;
+				}
+			}
+			break;
+		}
+	}
+	raw_report(target,
 		{0,{int32_t(std::clamp<int64_t>(dx,INT32_MIN,INT32_MAX)),int32_t(std::clamp<int64_t>(dy,INT32_MIN,INT32_MAX)),int32_t(button_flags),
 		int32_t(wheel),0,0}});
 }
@@ -1587,6 +1664,38 @@ void NativeWindows::receive(const DesktopEvent &event)
 		if (raw_mouse.registered) raw_mouse_input(event.x,event.y,0,0);
 		direct_input_change(RAVEN_INPUT_AXIS,0,event.x);
 		direct_input_change(RAVEN_INPUT_AXIS,1,event.y);
+		if (warp_lock_window && !(raw_mouse.registered && raw_mouse.no_legacy) && (event.x || event.y)) {
+			cursor_x+=event.x;
+			cursor_y+=event.y;
+			const uint64_t under=window_at(cursor_x,cursor_y);
+			const uint64_t target=capture && std::as_const(objects).window(capture) ? capture
+				: (under && std::as_const(objects).window(under) ? under
+				: (focus && std::as_const(objects).window(focus) ? focus : warp_lock_window));
+			if (const auto *win=std::as_const(objects).window(target); win && objects.window_visible(target) && messages.size()<10000) {
+				const int32_t cx=cursor_x-win->x, cy=cursor_y-win->y;
+				const Message input{target,mouse_buttons|keyboard_map.mouse_modifiers(),uint16_t(cx)|(uint64_t(uint16_t(cy))<<16),0x200U,message_time(),cursor_x,cursor_y};
+				bool merged=false;
+				for (auto it=messages.rbegin(); it!=messages.rend(); ++it) {
+					if (it->message==0xffU) continue;
+					if (it->message==0x200U && it->window==target) {
+						const auto thread=it->thread;
+						*it=input;
+						it->thread=thread;
+						it->kinds=2;
+						queue_changed(thread,2);
+						merged=true;
+					}
+					break;
+				}
+				if (!merged) queue(input,2);
+			}
+		}
+		if (warp_lock_window && warp_latched && !(cursor_count<0 || is_blank_cursor(std::as_const(objects),current_cursor) || mouse_buttons!=0 || (clip_window && clip_window==warp_lock_window))) {
+			if (++warp_rel_misses>=8) {
+				warp_latched=false;
+				update_warp_lock(false);
+			}
+		}
 		return;
 	}
 	if (event.kind==DesktopEventKind::pointer_wheel) {
@@ -1594,7 +1703,8 @@ void NativeWindows::receive(const DesktopEvent &event)
 		// the pointer; to the focus window when the pointer is over none of the program's.
 		const auto *source=std::as_const(objects).window(event.window);
 		if (!source || messages.size()>=10000) return;
-		const auto x=int64_t(source->outer.left)+event.x,y=int64_t(source->outer.top)+event.y;
+		const auto x=warp_lock_window ? int64_t(cursor_x) : int64_t(source->outer.left)+event.x,
+			y=warp_lock_window ? int64_t(cursor_y) : int64_t(source->outer.top)+event.y;
 		if (x<INT16_MIN || x>INT16_MAX || y<INT16_MIN || y>INT16_MAX) return;
 		uint64_t target=capture && std::as_const(objects).window(capture) ? capture : 0;
 		if (!target && source->visible && x>=source->outer.left && y>=source->outer.top && x<source->outer.right && y<source->outer.bottom)
@@ -1637,7 +1747,9 @@ void NativeWindows::receive(const DesktopEvent &event)
 	const auto *window=std::as_const(objects).window(event.window);
 	if (!window || !window->visible) throw std::runtime_error("pointer event targets an unavailable guest window");
 	if (messages.size()>=10000) throw std::runtime_error("guest input queue limit reached");
-	const auto x=int64_t(window->outer.left)+event.x,y=int64_t(window->outer.top)+event.y;
+	if (warp_lock_window && event.kind==DesktopEventKind::pointer_motion) return;
+	const auto x=warp_lock_window ? int64_t(cursor_x) : int64_t(window->outer.left)+event.x,
+		y=warp_lock_window ? int64_t(cursor_y) : int64_t(window->outer.top)+event.y;
 	if (x<INT32_MIN || x>INT32_MAX || y<INT32_MIN || y>INT32_MAX)
 		throw std::runtime_error("guest cursor coordinates overflow");
 	if (raw_mouse.registered) {
@@ -1658,6 +1770,7 @@ void NativeWindows::receive(const DesktopEvent &event)
 	direct_input.pointer_x=x; direct_input.pointer_y=y; direct_input.have_position=true;
 	direct_buttons();
 	mouse_buttons=buttons; cursor_x=int32_t(x); cursor_y=int32_t(y);
+	if (event.kind==DesktopEventKind::pointer_button && !mouse_buttons && warp_lock_window) update_warp_lock(false);
 	if (raw_mouse.registered && raw_mouse.no_legacy) return;
 	if (frame_drag.window) {
 		// The drag of a tool window's caption follows the pointer until the button goes up, wherever the pointer is over the program.

@@ -310,6 +310,11 @@ struct WaylandPresentation::State {
 				const auto x=int32_t(state.relative_x/256),y=int32_t(state.relative_y/256);
 				state.relative_x-=int64_t(x)*256; state.relative_y-=int64_t(y)*256;
 				if ((!x && !y) || state.pending.size()>=10000) return;
+				if (!state.pending.empty() && state.pending.back().kind==DesktopEventKind::pointer_relative && state.pending.back().window==state.pointer_window) {
+					state.pending.back().x+=x;
+					state.pending.back().y+=y;
+					return;
+				}
 				try { state.pending.push_back({state.pointer_window,0,0,0,DesktopEventKind::pointer_relative,x,y}); }
 				catch (...) { state.input_failed=true; }
 			}};

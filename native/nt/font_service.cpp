@@ -219,6 +219,10 @@ std::vector<uint8_t> scan_fonts()
 std::vector<InstalledFamily> installed_font_families()
 {
 	std::lock_guard lock(font_mutex);
+	static std::vector<InstalledFamily> cached_families;
+	static bool families_cached = false;
+	if (families_cached)
+		return cached_families;
 	scan_fonts();
 	// One entry per family: the upright face whose weight is nearest to regular.
 	std::map<std::u16string, InstalledFamily> chosen;
@@ -234,10 +238,12 @@ std::vector<InstalledFamily> installed_font_families()
 		if (found == chosen.end() || distance(face) < distance(found->second))
 			chosen[key] = face;
 	}
-	std::vector<InstalledFamily> families;
+	cached_families.clear();
+	cached_families.reserve(chosen.size());
 	for (auto &[key, face] : chosen)
-		families.push_back(std::move(face));
-	return families;
+		cached_families.push_back(std::move(face));
+	families_cached = true;
+	return cached_families;
 }
 
 uint32_t font_face_count(std::span<const uint8_t> bytes)
