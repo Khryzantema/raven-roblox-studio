@@ -90,7 +90,7 @@ bool WindowsProcesses::contains(pid_t pid) const
 	if (pid == ::getpid())
 		return true;
 	socklen_t length;
-	return runtime_process_alive(pid) && bound.contains(process_address(pid, length).sun_path);
+	return bound.contains(process_address(pid, length).sun_path) && runtime_process_alive(pid);
 }
 
 std::shared_ptr<HandleChannel> process_request_channel(pid_t pid)

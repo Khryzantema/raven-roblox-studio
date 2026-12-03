@@ -110,6 +110,8 @@ struct DesktopPresentation {
 	// Requests or leaves full screen for a top-level window, as Windows shows one whose rectangle covers the screen unless it is
 	// maximized with its caption. Said before the window's frame.
 	std::function<void(uint64_t,bool)> full_screen;
+	// Sets a custom RGBA cursor bitmap (straight alpha, width*height*4 bytes) with the given hotspot, keyed by its handle.
+	std::function<void(uint64_t id,uint32_t width,uint32_t height,int32_t hotspot_x,int32_t hotspot_y,std::span<const uint8_t> rgba)> cursor_image;
 };
 
 }

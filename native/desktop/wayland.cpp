@@ -42,6 +42,7 @@ static uint32_t cursor_shape(uint32_t cursor)
 	case 32513: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT;
 	case 32514: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT;
 	case 32515: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;
+	case 32516: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE;
 	case 32642: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE;
 	case 32643: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE;
 	case 32644: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE;
@@ -163,6 +164,11 @@ struct WaylandPresentation::State {
 #endif
 	// The cursor the program shows and the serial of the pointer's arrival on one of its surfaces, which setting the cursor quotes.
 	uint32_t cursor=32512,enter_serial=0;
+	wl_surface *cursor_surface=nullptr;
+	std::unique_ptr<Buffer> cursor_buffer;
+	bool cursor_custom=false;
+	uint64_t cursor_image_id=0;
+	int32_t cursor_hotspot_x=0,cursor_hotspot_y=0;
 	bool pointer_inside=false;
 	uint64_t pointer_window=0;
 	uint64_t keyboard_window=0;
@@ -248,6 +254,8 @@ struct WaylandPresentation::State {
 		if (shape_device) wp_cursor_shape_device_v1_destroy(shape_device);
 		if (shape_manager) wp_cursor_shape_manager_v1_destroy(shape_manager);
 #endif
+		cursor_buffer.reset();
+		if (cursor_surface) wl_surface_destroy(cursor_surface);
 		overlays.clear();
 		hosted.clear();
 #ifdef RAVEN_WAYLAND_VIEWPORTER
@@ -331,10 +339,54 @@ struct WaylandPresentation::State {
 	void show_cursor() {
 		if (!pointer || !pointer_inside) return;
 		if (!cursor) wl_pointer_set_cursor(pointer,enter_serial,nullptr,0,0);
+		else if (cursor_custom && cursor_surface) wl_pointer_set_cursor(pointer,enter_serial,cursor_surface,cursor_hotspot_x,cursor_hotspot_y);
 #ifdef RAVEN_WAYLAND_CURSOR_SHAPE
 		else if (shape_device) wp_cursor_shape_device_v1_set_shape(shape_device,enter_serial,cursor_shape(cursor));
 #endif
 		if (display) wl_display_flush(display);
+	}
+
+	void set_cursor_image(uint64_t id,uint32_t width,uint32_t height,int32_t hotspot_x,int32_t hotspot_y,std::span<const uint8_t> rgba) {
+		if (!compositor || !shm || !width || !height || width>256 || height>256 || rgba.size()<size_t(width)*height*4) {
+			if (!cursor_custom && cursor==32512) return;
+			cursor_custom=false; cursor_image_id=0; cursor=32512;
+			show_cursor();
+			return;
+		}
+		const int32_t hx=std::clamp(hotspot_x,0,int32_t(width)-1),hy=std::clamp(hotspot_y,0,int32_t(height)-1);
+		if (cursor_custom && cursor_image_id==id && cursor_hotspot_x==hx && cursor_hotspot_y==hy &&
+			cursor_buffer && cursor_buffer->width==width && cursor_buffer->height==height) return;
+		if (!cursor_surface) cursor_surface=wl_compositor_create_surface(compositor);
+		if (!cursor_surface) return;
+		auto buffer=std::make_unique<Buffer>();
+		buffer->width=width; buffer->height=height; buffer->alpha=true;
+		buffer->size=size_t(width)*height*4;
+		buffer->capacity=(buffer->size+4095)&~size_t(4095);
+		const int descriptor=int(syscall(SYS_memfd_create,"raven-cursor",MFD_CLOEXEC));
+		if (descriptor<0) return;
+		if (ftruncate(descriptor,off_t(buffer->capacity))<0) { close(descriptor); return; }
+		buffer->pixels=mmap(nullptr,buffer->capacity,PROT_READ|PROT_WRITE,MAP_SHARED,descriptor,0);
+		if (buffer->pixels==MAP_FAILED) { close(descriptor); return; }
+		buffer->pool=wl_shm_create_pool(shm,descriptor,int32_t(buffer->capacity));
+		close(descriptor);
+		if (!buffer->pool) return;
+		buffer->proxy=wl_shm_pool_create_buffer(buffer->pool,0,int32_t(width),int32_t(height),int32_t(width*4),WL_SHM_FORMAT_ARGB8888);
+		if (!buffer->proxy) return;
+		auto *dst=static_cast<uint8_t *>(buffer->pixels);
+		const size_t count=size_t(width)*height;
+		for (size_t i=0;i<count;++i) {
+			const uint32_t r=rgba[i*4],g=rgba[i*4+1],b=rgba[i*4+2],a=rgba[i*4+3];
+			dst[i*4]=uint8_t((b*a+127)/255);
+			dst[i*4+1]=uint8_t((g*a+127)/255);
+			dst[i*4+2]=uint8_t((r*a+127)/255);
+			dst[i*4+3]=uint8_t(a);
+		}
+		wl_surface_attach(cursor_surface,buffer->proxy,0,0);
+		wl_surface_damage_buffer(cursor_surface,0,0,int32_t(width),int32_t(height));
+		wl_surface_commit(cursor_surface);
+		cursor_buffer=std::move(buffer);
+		cursor_custom=true; cursor_image_id=id; cursor_hotspot_x=hx; cursor_hotspot_y=hy; cursor=1;
+		show_cursor();
 	}
 
 	// The end of a pointer frame. When it moved the pointer only relatively, the cursor moves by that much within the window it is on;
@@ -1398,13 +1450,18 @@ DesktopPresentation WaylandPresentation::callbacks()
 	[this] { state->connect(); return state->screen_size(); },
 	[this](uint64_t handle,bool maximized) { state->maximize(handle,maximized); },
 	[this](uint32_t shape) {
-		if (state->cursor==shape) return;
+		if (!state->cursor_custom && state->cursor==shape) return;
+		state->cursor_custom=false;
+		state->cursor_image_id=0;
 		state->cursor=shape;
 		state->show_cursor();
 	},
 	[this](uint64_t handle,uint64_t window,int32_t x,int32_t y,uint32_t width,uint32_t height,std::span<const uint8_t> pixels,size_t stride) {
 		state->overlay(handle,window,x,y,width,height,pixels,stride);
 	}};
+	result.cursor_image=[this](uint64_t id,uint32_t width,uint32_t height,int32_t hotspot_x,int32_t hotspot_y,std::span<const uint8_t> rgba) {
+		state->set_cursor_image(id,width,height,hotspot_x,hotspot_y,rgba);
+	};
 	result.transient_for=[this](uint64_t handle,uint64_t owner) { state->transient_for(handle,owner); };
 	result.embed=[this](uint64_t handle,uint64_t host) { state->embed(handle,host); };
 	result.full_screen=[this](uint64_t handle,bool wanted) { state->full_screen(handle,wanted); };

@@ -964,6 +964,7 @@ void NativeWindows::update_warp_lock(bool warped)
 		warp_lock_window=0;
 		warp_latched=false;
 		warp_rel_misses=0;
+		show_cursor();
 	}
 	if (!warped || !held || warp_lock_window || !root || !presentation.confine) return;
 	const auto *window=std::as_const(objects).window(root);
@@ -971,20 +972,39 @@ void NativeWindows::update_warp_lock(bool warped)
 	const int32_t x=cursor_x-window->outer.left,y=cursor_y-window->outer.top;
 	presentation.confine(root,std::array<int32_t,4>{x,y,x+1,y+1});
 	warp_lock_window=root;
+	show_cursor();
 }
 
 void NativeWindows::show_cursor()
 {
 	if (!presentation.cursor) return;
-	// A cursor that is not a system one (made from a bitmap, or a resource of a module) shows as the arrow,
-	// unless it is completely transparent (e.g. Qt::BlankCursor / Roblox in-game cursor), which hides the host cursor.
-	uint32_t shape=32512;
-	if (cursor_count<0 || is_blank_cursor(std::as_const(objects),current_cursor)) shape=0;
-	else if (current_cursor>=desktop_stock_cursor && current_cursor<desktop_stock_cursor+desktop_stock_cursor_count)
-		shape=uint32_t(32512+current_cursor-desktop_stock_cursor);
 	static const bool trace=std::getenv("RAVEN_TRACE_CURSOR")!=nullptr;
-	if (trace) fprintf(stderr,"cursor %llx count %d shape %u\n",(unsigned long long)current_cursor,cursor_count,shape);
-	presentation.cursor(shape);
+	if (cursor_count<0 || warp_lock_window || is_blank_cursor(std::as_const(objects),current_cursor)) {
+		if (trace) fprintf(stderr,"cursor %llx count %d shape 0\n",(unsigned long long)current_cursor,cursor_count);
+		presentation.cursor(0);
+		return;
+	}
+	if (current_cursor>=desktop_stock_cursor && current_cursor<desktop_stock_cursor+desktop_stock_cursor_count) {
+		const uint32_t shape=uint32_t(32512+current_cursor-desktop_stock_cursor);
+		if (trace) fprintf(stderr,"cursor %llx count %d shape %u\n",(unsigned long long)current_cursor,cursor_count,shape);
+		presentation.cursor(shape);
+		return;
+	}
+	if (presentation.cursor_image) {
+		if (const auto *icon=std::as_const(objects).icon(current_cursor);
+			icon && icon->image.color.width>0 && icon->image.color.height>0 &&
+			icon->image.color.width<=256 && icon->image.color.height<=256 &&
+			icon->image.color.rgba.size()>=size_t(icon->image.color.width)*icon->image.color.height*4) {
+			if (trace)
+				fprintf(stderr,"cursor %llx count %d custom %ux%u hot %d,%d\n",(unsigned long long)current_cursor,cursor_count,
+					icon->image.color.width,icon->image.color.height,icon->hotspot_x,icon->hotspot_y);
+			presentation.cursor_image(current_cursor,icon->image.color.width,icon->image.color.height,
+				icon->hotspot_x,icon->hotspot_y,icon->image.color.rgba);
+			return;
+		}
+	}
+	if (trace) fprintf(stderr,"cursor %llx count %d shape 32512\n",(unsigned long long)current_cursor,cursor_count);
+	presentation.cursor(32512);
 }
 
 void NativeWindows::flush_dirty(bool force)
@@ -1773,13 +1793,25 @@ void NativeWindows::receive(const DesktopEvent &event)
 	if (event.kind==DesktopEventKind::pointer_button && !mouse_buttons && warp_lock_window) update_warp_lock(false);
 	if (raw_mouse.registered && raw_mouse.no_legacy) return;
 	if (frame_drag.window) {
-		// The drag of a tool window's caption follows the pointer until the button goes up, wherever the pointer is over the program.
+		// The drag of a tool/child window's caption or sizing border follows the pointer until the button goes up.
 		if (!std::as_const(objects).window(frame_drag.window) || !(buttons & 1)) {
 			frame_drag.window=0;
 		} else if (message==0x200) {
 			const int32_t dx=int32_t(x)-frame_drag.start_x,dy=int32_t(y)-frame_drag.start_y;
-			const auto &origin=frame_drag.origin;
-			place_window(frame_drag.window,{origin.left+dx,origin.top+dy,origin.right+dx,origin.bottom+dy},0,0x1 | 0x4 | 0x10);
+			DesktopRect next=frame_drag.origin;
+			uint32_t swp_flags=0x4 | 0x10;
+			if (frame_drag.hit==2) {
+				next={next.left+dx,next.top+dy,next.right+dx,next.bottom+dy};
+				swp_flags|=0x1;
+			} else {
+				constexpr int32_t min_w=80,min_h=40;
+				const uint64_t h=frame_drag.hit;
+				if (h==10 || h==13 || h==16) next.left=std::min(next.left+dx,next.right-min_w);
+				if (h==11 || h==14 || h==17) next.right=std::max(next.right+dx,next.left+min_w);
+				if (h==12 || h==13 || h==14) next.top=std::min(next.top+dy,next.bottom-min_h);
+				if (h==15 || h==16 || h==17) next.bottom=std::max(next.bottom+dy,next.top+min_h);
+			}
+			place_window(frame_drag.window,next,0,swp_flags);
 			return;
 		}
 	}
@@ -1853,11 +1885,9 @@ void NativeWindows::place_pointer(const DesktopEvent &event,uint32_t message,uin
 	const auto target=capture ? capture : pointer_child(event.window,int32_t(x),int32_t(y));auto *window=objects.window(target);
 	if (!window || !objects.window_visible(target)) return;
 	track_pointer(target);
-	const bool inset=window->x!=window->outer.left || window->y!=window->outer.top ||
-		int64_t(window->width)!=int64_t(window->outer.right)-window->outer.left ||
-		int64_t(window->height)!=int64_t(window->outer.bottom)-window->outer.top;
 	const bool inside=x>=window->outer.left && y>=window->outer.top && x<window->outer.right && y<window->outer.bottom;
-	const auto hit=!capture && inset && inside ? send(target,0x84,0,uint16_t(x)|(uint64_t(uint16_t(y))<<16)) : 1;
+	auto hit=!capture && inside ? send(target,0x84,0,uint16_t(x)|(uint64_t(uint16_t(y))<<16)) : 1;
+	if (int32_t(hit)==-1) hit=1;
 	window=objects.window(target);
 	if (trace_buttons_enabled() && message!=0x200)
 		fprintf(stderr,"button %x target %llx hit %llx visible %d\n",message,(unsigned long long)target,(unsigned long long)hit,

@@ -1,4 +1,5 @@
 #include "graphics/vulkan_present.h"
+#include "cpu/call_cycles.h"
 #include "desktop/foreign_surface.h"
 #include "desktop/shared_pixels.h"
 #include "graphics/vulkan_inprocess.h"
@@ -371,6 +372,8 @@ VkResult VulkanPresenter::present(Shown &item, uint32_t image, int sync)
 {
 	if (item.foreign)
 		return present_foreign(item, image, sync);
+	const bool track_lag = CallCycles::instance().lag_enabled();
+	const auto present_start = track_lag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	const int descriptor = take_descriptor(sync);
 	const auto size = windows.size ? windows.size(item.window) : std::nullopt;
 	const VkResult answer = size && (size->first != item.extent.width || size->second != item.extent.height) ? VK_ERROR_OUT_OF_DATE_KHR
@@ -432,6 +435,11 @@ VkResult VulkanPresenter::present(Shown &item, uint32_t image, int sync)
 	const VkPresentInfoKHR shown_info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &item.drawn[target], 1, &item.swapchain, &target,
 		nullptr};
 	const VkResult presented = vkQueuePresentKHR(queue, &shown_info);
+	if (track_lag) {
+		const auto present_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - present_start).count());
+		CallCycles::instance().presented(item.window, item.extent.width, item.extent.height, present_ns);
+	}
 	item.slot ^= 1;
 	if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
 		close_target(item);

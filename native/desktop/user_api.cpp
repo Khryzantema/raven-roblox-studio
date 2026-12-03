@@ -308,8 +308,9 @@ void NativeWindows::register_api(ApiRegistry &registry)
 			call.fail(87, 0);
 			return;
 		}
-		call.store<uint32_t>(call[0] + 4, 1);
-		call.store_pointer(call[0] + 8, 0);
+		const bool shown = cursor_count >= 0 && !warp_lock_window && current_cursor != 0;
+		call.store<uint32_t>(call[0] + 4, shown ? 1 : 0);
+		call.store_pointer(call[0] + 8, current_cursor);
 		call.store<int32_t>(call[0] + 8 + width, cursor_x);
 		call.store<int32_t>(call[0] + 12 + width, cursor_y);
 		call.ret(1);

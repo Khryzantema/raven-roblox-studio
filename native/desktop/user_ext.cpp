@@ -252,7 +252,34 @@ void NativeWindows::register_ext_api(ApiRegistry &registry)
 		call.ret(last!=retrieved.end() ? last->second.time : 0);
 	});
 	registry.add("mouse_event", 5, [](ApiCall &call) { call.ret(0); });
-	registry.add("DragDetect", 3, [](ApiCall &call) { call.ret(0); });
+	registry.add("DragDetect", 3, [this](ApiCall &call) {
+		const bool packed = process.mode() != NativeMode::x86;
+		const int32_t start_x = int32_t(uint32_t(call[1]));
+		const int32_t start_y = packed ? int32_t(uint32_t(call[1] >> 32)) : call.i32(2);
+		if (!(mouse_buttons & 1)) {
+			call.ret(0);
+			return;
+		}
+		const auto me = environment.thread_id();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (std::chrono::steady_clock::now() < deadline) {
+			if (std::abs(cursor_x - start_x) >= 4 || std::abs(cursor_y - start_y) >= 4) {
+				call.ret(1);
+				return;
+			}
+			if (block_hook && me) {
+				const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+				block_hook([&] { return sent_for(me); }, wake);
+			}
+			collect_input(std::chrono::milliseconds(block_hook && me ? 0 : 10));
+			deliver_pending();
+			if (!(mouse_buttons & 1)) {
+				call.ret(0);
+				return;
+			}
+		}
+		call.ret(0);
+	});
 	registry.add("SetWindowContextHelpId", 2, [](ApiCall &call) { call.ret(1); });
 	// No WinHelp viewer comes with Windows any more, nor with Raven: HELP_QUIT, which MFC frames send as they close, finds no help open
 	// and succeeds; asking for a help file fails.

@@ -34,6 +34,7 @@ public:
 	~FileObject() override;
 	// Synchronous file handles are always signaled.
 	int signaled(uint32_t) const override { return 1; }
+	bool closes_beside() const override { return !(flags & 0x04000000U) && !directory_watch && !serial; }
 	int descriptor;
 	// A writable description of the same file for the byte-range locks of a handle opened only for reading, opened on first use.
 	int lock_descriptor = -1;

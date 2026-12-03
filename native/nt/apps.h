@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -75,6 +76,7 @@ public:
 private:
 	void read_deleted() const;
 	void read_made() const;
+	mutable std::recursive_mutex lock;
 	InstalledApp owner;
 	std::filesystem::path prefix, layer;
 	mutable std::vector<std::string> removed, made;

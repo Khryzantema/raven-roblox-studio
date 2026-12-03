@@ -2348,8 +2348,10 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 			}
 		image.has_alpha = any_alpha;
 		if (!any_alpha)
-			for (size_t i = 0; i < image.and_mask.size(); ++i)
-				image.color.rgba[i * 4 + 3] = image.and_mask[i] ? 0 : 255;
+			for (size_t i = 0; i < image.and_mask.size(); ++i) {
+				const bool inverted = depth == 1 && image.and_mask[i] && image.color.rgba[i * 4] != 0;
+				image.color.rgba[i * 4 + 3] = (image.and_mask[i] && !inverted) ? 0 : 255;
+			}
 		return icon;
 	};
 	// CreateIcon(instance, width, height, planes, bits per pixel, AND bits, XOR bits).
@@ -2444,9 +2446,18 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 						image.xor_mask[size_t(y) * width_px + x] = bit_at(*mask, x, y + height_px);
 			}
 			image.has_alpha = any_alpha;
-			if (!any_alpha)
-				for (size_t i = 0; i < image.and_mask.size(); ++i)
-					image.color.rgba[i * 4 + 3] = image.and_mask[i] ? 0 : 255;
+			bool empty_argb = color && color->depth == 32 && !any_alpha;
+			if (empty_argb)
+				for (size_t i = 0; i < image.color.rgba.size(); ++i)
+					if (image.color.rgba[i] != 0) {
+						empty_argb = false;
+						break;
+					}
+			if (!any_alpha && !empty_argb)
+				for (size_t i = 0; i < image.and_mask.size(); ++i) {
+					const bool inverted = !color && image.and_mask[i] && !image.xor_mask.empty() && image.xor_mask[i];
+					image.color.rgba[i * 4 + 3] = (image.and_mask[i] && !inverted) ? 0 : 255;
+				}
 			const auto handle = objects.add(std::move(icon));
 			if (!handle)
 				throw uint32_t(8);

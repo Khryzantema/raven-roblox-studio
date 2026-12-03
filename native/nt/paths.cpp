@@ -667,6 +667,8 @@ bool NativePaths::prepare_change(Resolved &resolved, bool copy, bool tree) const
 		layer.claim(relative);
 		return true;
 	}
+	static std::mutex copy_lock;
+	std::lock_guard copy_guard(copy_lock);
 	const auto target = in_layer ? resolved.host : layer_root() / relative;
 	std::error_code error;
 	// The folders above it, as the prefix spells them.
@@ -882,7 +884,7 @@ bool NativePaths::set_current(std::u16string_view path)
 bool NativePaths::resolves_alone(std::u16string_view path) const
 {
 	const auto named = full(path);
-	return !wow64 && !app_layer().active() && !named.empty() && (named[0] | 0x20) != u'z';
+	return !wow64 && !named.empty() && (named[0] | 0x20) != u'z';
 }
 
 std::u16string NativePaths::dos(const std::filesystem::path &host) const

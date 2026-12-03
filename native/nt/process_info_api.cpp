@@ -18,6 +18,7 @@
 #include <new>
 #include <sstream>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -1090,13 +1091,20 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 			call.ret(length);
 		});
 	// Toolhelp lists retain the entries present when the snapshot was taken.
-	const auto take_snapshot = [&objects, &context, module_list](uint32_t flags) {
+	auto module_path_cache = std::make_shared<std::unordered_map<std::string, std::u16string>>();
+	const auto take_snapshot = [&objects, &context, module_list, module_path_cache](uint32_t flags) {
 		auto snapshot = std::make_shared<Snapshot>();
+		std::optional<WindowsProcesses> processes_cache;
+		const auto &get_processes = [&]() -> const WindowsProcesses & {
+			if (!processes_cache)
+				processes_cache.emplace();
+			return *processes_cache;
+		};
 		if (flags & 2) {
 			// Every running instance of the runtime is a Windows process here: the programs this one started, its parent, and the
 			// processes those started in turn. The name is the program each one runs; its parent is the instance that started it.
 			const auto image = context.launch.image_path;
-			const WindowsProcesses processes;
+			const auto &processes = get_processes();
 			snapshot->processes.push_back({uint32_t(::getpid()), processes.contains(::getppid()) ? uint32_t(::getppid()) : 0, image.substr(image.find_last_of(u'\\') + 1)});
 			std::error_code error;
 			for (const auto &entry : std::filesystem::directory_iterator("/proc", error)) {
@@ -1135,8 +1143,19 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 			for (const auto *module : module_list()) {
 				// The program's own path for the executable; the libraries beside it, or the system directory for those the runtime supplies.
 				const auto name = from_utf8(module->name);
-				const auto path = module == &context.entry ? context.launch.image_path : module->runtime_api ? u"C:\\Windows\\System32\\" + name :
-					!module->file.empty() ? context.paths.dos(module->file) : context.paths.library_location(context.launch.image_path, name, context.entry.image.is_64);
+				std::u16string path;
+				if (module == &context.entry) {
+					path = context.launch.image_path;
+				} else if (module->runtime_api) {
+					path = u"C:\\Windows\\System32\\" + name;
+				} else if (!module->file.empty()) {
+					path = context.paths.dos(module->file);
+				} else {
+					auto [it, inserted] = module_path_cache->try_emplace(module->name);
+					if (inserted)
+						it->second = context.paths.library_location(context.launch.image_path, name, context.entry.image.is_64);
+					path = it->second;
+				}
 				snapshot->modules.push_back({module->loaded.base(), module->image.image_size, name, path});
 			}
 		if (flags & 4) {
@@ -1153,13 +1172,14 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 				}
 			};
 			append_threads(uint32_t(::getpid()), objects.process_request(request));
+			const auto &processes = get_processes();
 			std::error_code error;
 			for (const auto &entry : std::filesystem::directory_iterator("/proc", error)) {
 				const auto name = entry.path().filename().string();
 				if (name.empty() || !std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; }))
 					continue;
 				const auto pid = pid_t(std::stol(name));
-				if (pid == ::getpid())
+				if (pid == ::getpid() || !processes.contains(pid))
 					continue;
 				// A new child already has its parent channel while its process listener is still being initialized.
 				const auto child = find_child(pid);

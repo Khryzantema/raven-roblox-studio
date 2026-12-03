@@ -310,6 +310,7 @@ bool remove_app(const std::filesystem::path &prefix, std::string_view id)
 
 void AppLayer::set(const std::filesystem::path &prefix_root, InstalledApp app)
 {
+	std::lock_guard guard(lock);
 	owner = std::move(app);
 	prefix = std::filesystem::absolute(prefix_root).lexically_normal();
 	layer = layers_directory(prefix) / owner.id;
@@ -322,6 +323,7 @@ void AppLayer::set(const std::filesystem::path &prefix_root, InstalledApp app)
 // What the program made, a line each: "path RELATIVE" or "key FOLDED", in <id>.made beside its layer, which the confined runtime writes.
 void AppLayer::read_made() const
 {
+	std::lock_guard guard(lock);
 	const auto file = layer.parent_path() / (owner.id + ".made");
 	struct stat status{};
 	const long long stamp = ::stat(file.c_str(), &status) ? -1 : status.st_mtim.tv_sec * 1000000000LL + status.st_mtim.tv_nsec + status.st_size;
@@ -340,6 +342,7 @@ void AppLayer::read_made() const
 
 void AppLayer::claim(std::string_view relative) const
 {
+	std::lock_guard guard(lock);
 	if (!active() || owns(relative))
 		return;
 	const auto file = layer.parent_path() / (owner.id + ".made");
@@ -349,6 +352,9 @@ void AppLayer::claim(std::string_view relative) const
 	const int descriptor = ::open(file.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
 	if (descriptor >= 0) {
 		[[maybe_unused]] const auto written = ::write(descriptor, line.data(), line.size());
+		struct stat status{};
+		if (::fstat(descriptor, &status) == 0)
+			made_stamp = status.st_mtim.tv_sec * 1000000000LL + status.st_mtim.tv_nsec + status.st_size;
 		::close(descriptor);
 	}
 	made.push_back(lower(relative));
@@ -356,6 +362,7 @@ void AppLayer::claim(std::string_view relative) const
 
 void AppLayer::claim_key(std::u16string_view folded) const
 {
+	std::lock_guard guard(lock);
 	if (!active() || owns_key(folded))
 		return;
 	const auto file = layer.parent_path() / (owner.id + ".made");
@@ -365,6 +372,9 @@ void AppLayer::claim_key(std::u16string_view folded) const
 	const int descriptor = ::open(file.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
 	if (descriptor >= 0) {
 		[[maybe_unused]] const auto written = ::write(descriptor, line.data(), line.size());
+		struct stat status{};
+		if (::fstat(descriptor, &status) == 0)
+			made_stamp = status.st_mtim.tv_sec * 1000000000LL + status.st_mtim.tv_nsec + status.st_size;
 		::close(descriptor);
 	}
 	made_keys.emplace_back(folded);
@@ -372,28 +382,33 @@ void AppLayer::claim_key(std::u16string_view folded) const
 
 bool AppLayer::owns(std::string_view relative) const
 {
+	std::lock_guard guard(lock);
 	if (!active())
 		return true;
+	const auto text = lower(relative);
+	const auto within_lower = [](std::string_view inner, std::string_view outer) {
+		return inner.size() >= outer.size() && inner.compare(0, outer.size(), outer) == 0 &&
+			(inner.size() == outer.size() || inner[outer.size()] == '/');
+	};
 	for (const auto &folder : owner.folders)
-		if (within(relative, folder))
+		if (within(text, folder))
 			return true;
 	for (const auto &file : owner.files)
-		if (lower(file) == lower(relative))
+		if (lower(file) == text)
 			return true;
 	read_made();
 	for (const auto &path : made)
-		if (within(relative, path))
+		if (within_lower(text, path))
 			return true;
 	// The person's documents and the temporary files are everyone's: what one program saves there another opens.
-	const auto text = lower(relative);
-	if (within(text, "drive_c/windows/temp"))
+	if (within_lower(text, "drive_c/windows/temp"))
 		return true;
 	if (text.starts_with("drive_c/users/")) {
 		const auto user = text.find('/', 14);
 		if (user != text.npos) {
 			const auto rest = std::string_view(text).substr(user + 1);
 			for (const std::string_view shared : {"documents", "desktop", "downloads", "music", "pictures", "videos", "appdata/local/temp"})
-				if (within(rest, shared))
+				if (within_lower(rest, shared))
 					return true;
 		}
 	}
@@ -403,6 +418,7 @@ bool AppLayer::owns(std::string_view relative) const
 
 bool AppLayer::owns_key(std::u16string_view folded) const
 {
+	std::lock_guard guard(lock);
 	if (!active())
 		return true;
 	for (const auto &key : owner.keys)
@@ -453,6 +469,7 @@ bool registration_key(std::u16string_view folded)
 
 void AppLayer::read_deleted() const
 {
+	std::lock_guard guard(lock);
 	const auto file = layer.parent_path() / (owner.id + ".deleted");
 	struct stat status{};
 	const long long stamp = ::stat(file.c_str(), &status) ? -1 : status.st_mtim.tv_sec * 1000000000LL + status.st_mtim.tv_nsec + status.st_size;
@@ -468,19 +485,22 @@ void AppLayer::read_deleted() const
 
 bool AppLayer::deleted(std::string_view relative) const
 {
+	std::lock_guard guard(lock);
 	if (!active())
 		return false;
 	read_deleted();
 	if (removed.empty())
 		return false;
+	const auto text = lower(relative);
 	for (const auto &path : removed)
-		if (within(relative, path))
+		if (text.size() >= path.size() && text.compare(0, path.size(), path) == 0 && (text.size() == path.size() || text[path.size()] == '/'))
 			return true;
 	return false;
 }
 
 void AppLayer::mark_deleted(std::string_view relative, bool value) const
 {
+	std::lock_guard guard(lock);
 	read_deleted();
 	const auto text = lower(relative);
 	const bool present = std::find(removed.begin(), removed.end(), text) != removed.end();
@@ -505,6 +525,7 @@ void AppLayer::mark_deleted(std::string_view relative, bool value) const
 
 void AppLayer::hide(const std::filesystem::path &host) const
 {
+	std::lock_guard guard(lock);
 	if (!active())
 		return;
 	const auto relative = relative_text(std::filesystem::absolute(host), layer);

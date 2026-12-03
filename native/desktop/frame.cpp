@@ -125,9 +125,9 @@ void NativeWindows::nonclient_pointer(uint64_t handle,uint64_t hit,uint32_t mess
 	if (message==0x201) {
 		pressed_frame_hit=hit; pressed_frame_window=handle;
 		// A drag that starts on the caption or a sizing border continues in the compositor (maximized windows do not move).
-		// A tool window shown on its owner is moved here: the compositor moves only the host windows it places itself.
-		if (hit==2 && shown_on_owner(*window) && !(window->style & 0x01000000U)) {
-			frame_drag={handle,cursor_x,cursor_y,window->outer};
+		// A tool window shown on its owner or a child window is moved/sized here: the compositor moves/sizes only its own toplevels.
+		if ((hit==2 || (hit>=10 && hit<=17)) && (shown_on_owner(*window) || window->parent) && !(window->style & 0x01000000U)) {
+			frame_drag={handle,hit,cursor_x,cursor_y,window->outer};
 			return;
 		}
 		if (presentation.interactive && !(window->style & 0x01000000U)) {

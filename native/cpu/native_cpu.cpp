@@ -2686,13 +2686,18 @@ bool NativeProcess::serve_alone(uint64_t *block)
 	if (block[ServedQueue::enabled] && !drain_queued_alone(block))
 		return false;
 	const uint64_t since = __rdtsc();
+	auto &cycles = CallCycles::instance();
+	if (cycles.lag_enabled())
+		cycles.enter_flight(stub, since);
 	const auto result = state->concurrent_served(stub, block + 1);
-	if (!result)
+	if (!result) {
+		if (cycles.lag_enabled())
+			cycles.leave_flight();
 		return false;
+	}
 	block[10] = *result;
 	block[11] = 0;
-	auto &cycles = CallCycles::instance();
-	if (cycles.enabled())
+	if (cycles.any_enabled())
 		cycles.answered(block, stub, cycles.seen(block, stub, since), true);
 	__atomic_store_n(&block[0], 0, __ATOMIC_RELEASE);
 	return true;

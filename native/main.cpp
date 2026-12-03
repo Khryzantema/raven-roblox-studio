@@ -22,6 +22,7 @@
 #include "nt/system_exports.h"
 #include "nt/warm_host.h"
 #include "nt/clock_calibration.h"
+#include "desktop/portal_picker.h"
 #ifdef RAVEN_OPENGL
 #include "graphics/opengl_bridge.h"
 #endif
@@ -443,6 +444,7 @@ int main(int argc, char **argv)
 					// host paths on its command line, as the person running it handed them over. A program another one started gets no more than
 					// its creator had.
 					// The runtime's control panel and file dialog, run from the runtime's own folder, are trusted.
+					bool is_picker=false;
 					{
 						const auto runtime=std::filesystem::read_symlink("/proc/self/exe").parent_path();
 						std::error_code error;
@@ -450,6 +452,7 @@ int main(int argc, char **argv)
 						const auto name=image.filename().string();
 						const bool trusted=!error && (image.parent_path()==runtime || image.parent_path()==runtime/"x86") &&
 							(name=="control.exe" || name=="raven-picker.exe");
+						is_picker=trusted && name=="raven-picker.exe";
 						raven::sandbox().set_trusted(trusted);
 						// A trusted program goes by the name it has in the prefix's system folder.
 						raven::sandbox().set_program(trusted ? (image.parent_path()==runtime ? u"C:\\Windows\\System32\\" : u"C:\\Windows\\SysWOW64\\")+raven::from_utf8(name) :
@@ -457,6 +460,10 @@ int main(int argc, char **argv)
 					}
 					raven::sandbox().load(prefix.root());
 					raven::sandbox().allow_system_reading();
+					if (is_picker && suspended_fd<0 && raven::run_portal_picker(prefix.root())) {
+						leave_exit_code(0);
+						return 0;
+					}
 					if (handle_channel_fd<0 && !command_line_text) {
 						const auto root=std::filesystem::absolute(prefix.root()).lexically_normal().string()+"/";
 						if (!directory.lexically_normal().string().starts_with(root)) raven::sandbox().grant(directory,true);

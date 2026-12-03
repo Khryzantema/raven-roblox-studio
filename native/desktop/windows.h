@@ -461,9 +461,9 @@ private:
 	// Input that arrives while a pointer event is being placed in the queue (the program runs during its hit test, cursor request and
 	// parent notifications and may pump): it is taken in after the event, so the program sees the input in the order it happened.
 	bool placing_pointer=false;
-	// A tool window shown as a popup of its owner is moved by the program's side, as the compositor moves only toplevels: the window
-	// whose caption is being dragged, where the pointer started and where the window was then.
-	struct FrameDrag { uint64_t window=0; int32_t start_x=0,start_y=0; DesktopRect origin{}; } frame_drag;
+	// A tool or child window moved/resized by the program's side: the window, hit code (2=caption, 10..17=sizing edge),
+	// where the pointer started and where the window was then.
+	struct FrameDrag { uint64_t window=0, hit=0; int32_t start_x=0,start_y=0; DesktopRect origin{}; } frame_drag;
 	// The last press in a client area, which the next press of the same button may turn into a double click.
 	struct LastPress { uint64_t window=0; uint32_t message=0,time=0; int32_t x=0,y=0; } last_press;
 	// True when the window appears as a popup of its owner's host window rather than as a host window of its own.

@@ -23,8 +23,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace raven {
@@ -2726,8 +2728,51 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 			hints.ai_flags |= AI_NUMERICHOST;
 			use = &hints;
 		}
-		addrinfo *found = nullptr;
-		const int status = ::getaddrinfo(call[0] ? node.c_str() : nullptr, call[1] ? service.c_str() : nullptr, use, &found);
+		struct AddrInfoTask {
+			std::string node, service;
+			bool has_node = false, has_service = false, has_hints = false;
+			addrinfo hints{};
+			int status = 0;
+			addrinfo *found = nullptr;
+			int done_fd = -1;
+			~AddrInfoTask()
+			{
+				if (found)
+					::freeaddrinfo(found);
+				if (done_fd >= 0)
+					::close(done_fd);
+			}
+			void run()
+			{
+				status = ::getaddrinfo(has_node ? node.c_str() : nullptr, has_service ? service.c_str() : nullptr, has_hints ? &hints : nullptr, &found);
+			}
+		};
+		auto task = std::make_shared<AddrInfoTask>();
+		task->node = node;
+		task->service = service;
+		task->has_node = call[0] != 0;
+		task->has_service = call[1] != 0;
+		task->has_hints = use != nullptr;
+		if (use)
+			task->hints = *use;
+		if (context.threads.waits_outside()) {
+			const int done_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+			if (done_fd >= 0) {
+				task->done_fd = done_fd;
+				std::thread([task] {
+					task->run();
+					const uint64_t one = 1;
+					[[maybe_unused]] const auto written = ::write(task->done_fd, &one, sizeof one);
+				}).detach();
+				context.threads.wait_descriptor(done_fd, POLLIN, std::nullopt);
+			} else {
+				task->run();
+			}
+		} else {
+			task->run();
+		}
+		const int status = task->status;
+		addrinfo *found = std::exchange(task->found, nullptr);
 		if (status) {
 			const uint32_t error = status == EAI_NONAME || status == EAI_NODATA ? wsahost_not_found : status == EAI_AGAIN ? 11002 :
 				status == EAI_FAIL ? 11003 : status == EAI_SERVICE ? 10109 : status == EAI_FAMILY ? wsaeafnosupport : status == EAI_SOCKTYPE ? wsaesocktnosupport : wsaeinval;
@@ -2806,14 +2851,55 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 	});
 	registry.add("GetAddrInfoExCancel", 1, [](ApiCall &call) { call.ret(6); });
 	// getnameinfo and GetNameInfoW: the host and service of an address, by the host resolver, with Winsock's NI_ flags.
-	const auto name_of_address = [](ApiCall &call, bool wide) {
+	const auto name_of_address = [&threads](ApiCall &call, bool wide) {
 		const auto address = host_address(call, call[0], size_t(call.i32(1)));
 		const uint32_t flags = call.u32(6);
 		const int host_flags = (flags & 0x01 ? NI_NOFQDN : 0) | ((flags & 0x02) || !sandbox().network() ? NI_NUMERICHOST : 0) | (flags & 0x04 ? NI_NAMEREQD : 0) |
 			(flags & 0x08 ? NI_NUMERICSERV : 0) | (flags & 0x10 ? NI_DGRAM : 0);
-		char host[1025] = {}, service[32] = {};
-		const int status = ::getnameinfo(reinterpret_cast<const sockaddr *>(address.data()), socklen_t(address.size()), call[2] ? host : nullptr,
-			call[2] ? sizeof host : 0, call[4] ? service : nullptr, call[4] ? sizeof service : 0, host_flags);
+		struct NameInfoTask {
+			std::vector<uint8_t> address;
+			bool want_host = false, want_service = false;
+			int host_flags = 0;
+			int status = 0;
+			char host[1025] = {};
+			char service[32] = {};
+			int done_fd = -1;
+			~NameInfoTask()
+			{
+				if (done_fd >= 0)
+					::close(done_fd);
+			}
+			void run()
+			{
+				status = ::getnameinfo(reinterpret_cast<const sockaddr *>(address.data()), socklen_t(address.size()),
+					want_host ? host : nullptr, want_host ? sizeof host : 0,
+					want_service ? service : nullptr, want_service ? sizeof service : 0, host_flags);
+			}
+		};
+		auto task = std::make_shared<NameInfoTask>();
+		task->address = address;
+		task->want_host = call[2] != 0;
+		task->want_service = call[4] != 0;
+		task->host_flags = host_flags;
+		if (threads.waits_outside()) {
+			const int done_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+			if (done_fd >= 0) {
+				task->done_fd = done_fd;
+				std::thread([task] {
+					task->run();
+					const uint64_t one = 1;
+					[[maybe_unused]] const auto written = ::write(task->done_fd, &one, sizeof one);
+				}).detach();
+				threads.wait_descriptor(done_fd, POLLIN, std::nullopt);
+			} else {
+				task->run();
+			}
+		} else {
+			task->run();
+		}
+		const int status = task->status;
+		const char *host = task->host;
+		const char *service = task->service;
 		if (status) {
 			const uint32_t error = status == EAI_NONAME ? wsahost_not_found : status == EAI_AGAIN ? 11002 : status == EAI_FAMILY ? wsaeafnosupport : wsaeinval;
 			call.fail(error, error);

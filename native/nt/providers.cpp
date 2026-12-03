@@ -354,8 +354,9 @@ static bool beside_api(std::string_view module, std::string_view name)
 	// tables (see VulkanBridge::dispatch_beside).
 	if (module == "vulkan-1.dll")
 		return !vulkan_inprocess_requested() && (name.starts_with("vkCmd") || vulkan_beside_api(name));
-	static constexpr std::array<std::string_view, 28> files{"ReadFile", "WriteFile", "SetFilePointer", "SetFilePointerEx", "GetFileSize",
+	static constexpr std::array<std::string_view, 36> files{"ReadFile", "WriteFile", "SetFilePointer", "SetFilePointerEx", "GetFileSize",
 		"GetFileSizeEx", "VirtualQuery", "VirtualAlloc", "VirtualFree", "VirtualProtect", "CreateEventW", "CloseHandle",
+		"CreateFileW", "FlushFileBuffers", "LockFileEx", "UnlockFileEx", "LockFile", "UnlockFile", "SetEndOfFile", "GetFileInformationByHandle",
 		"GetFileAttributesW", "GetFileAttributesExW", "GetFullPathNameW", "SetErrorMode", "GetErrorMode",
 		"FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToLocalFileTime", "LocalFileTimeToFileTime",
 		"DosDateTimeToFileTime", "FileTimeToDosDateTime", "GetTickCount", "GetTickCount64",
@@ -3312,8 +3313,8 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	const uint64_t served_guest = process.map_shared(served_file, 4096);
 	close(served_file);
 	std::map<uint64_t, std::string> served_names;
-	// Every stub by the API it serves, for what RAVEN_CYCLES reports; made only when it reports, as it copies thousands of names.
-	const bool cycles_named = CallCycles::instance().enabled();
+	// Every stub by the API it serves, for what RAVEN_CYCLES / RAVEN_LAG_MS reports; made only when it reports, as it copies thousands of names.
+	const bool cycles_named = CallCycles::instance().any_enabled();
 	std::map<uint64_t, std::string> stub_names;
 	// The pointers live in the module images, which outlast this process: they are cleared when it ends so that another process mapping
 	// the same images starts with its stubs trapping.

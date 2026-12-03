@@ -387,16 +387,16 @@ private:
 	bool overflowed = false;
 };
 
-// ReadFile and WriteFile of a plain file served beside the turn (ApiCall::alone): a regular file opened for synchronous transfers, no
-// OVERLAPPED, a count to report. Anything else (a pipe, a console, an overlapped handle, an error to report) is served in the turn. The
+// ReadFile and WriteFile of a plain file served beside the turn (ApiCall::alone): a regular file opened for synchronous transfers, with or
+// without an OVERLAPPED offset. Anything else (a pipe, a console, an overlapped handle, an error to report) is served in the turn. The
 // file pointer moves only once the guest holds what was read, so a read that needs the turn after all is served again from where it began.
 static std::shared_ptr<FileObject> plain_file(NativeObjects &objects, ApiCall &call)
 {
-	if (call[4] || !call[3] || call.u32(2) > (16U << 20))
+	if ((!call[3] && !call[4]) || call.u32(2) > (16U << 20))
 		throw ApiNeedsTurn{};
 	auto file = std::dynamic_pointer_cast<FileObject>(objects.object_alone(call[0], 0));
 	struct stat status{};
-	if (!file || file->directory || (file->flags & 0x40000000U) || ::fstat(file->descriptor, &status) || !S_ISREG(status.st_mode))
+	if (!file || file->directory || file->serial || (file->flags & 0x40000000U) || ::fstat(file->descriptor, &status) || !S_ISREG(status.st_mode))
 		throw ApiNeedsTurn{};
 	return file;
 }
@@ -462,9 +462,11 @@ static void read_beside(NativeObjects &objects, ApiCall &call)
 	const auto file = plain_file(objects, call);
 	if (!file->readable())
 		throw ApiNeedsTurn{};
+	const bool has_overlapped = call[4] != 0;
+	const uint64_t offset = has_overlapped ? call.load<uint64_t>(call[4] + 2 * call.pointer_width()) : 0;
 	std::vector<uint8_t> buffer(call.u32(2));
 	std::lock_guard lock(file->transfer);
-	const off_t position = ::lseek(file->descriptor, 0, SEEK_CUR);
+	const off_t position = has_overlapped ? off_t(offset) : ::lseek(file->descriptor, 0, SEEK_CUR);
 	if (position < 0)
 		throw ApiNeedsTurn{};
 	ssize_t count;
@@ -472,7 +474,12 @@ static void read_beside(NativeObjects &objects, ApiCall &call)
 	if (count < 0)
 		throw ApiNeedsTurn{};
 	call.write(call[1], std::span<const uint8_t>(buffer.data(), size_t(count)));
-	call.store<uint32_t>(call[3], uint32_t(count));
+	if (call[3])
+		call.store<uint32_t>(call[3], uint32_t(count));
+	if (has_overlapped) {
+		call.store_pointer(call[4], 0);
+		call.store_pointer(call[4] + call.pointer_width(), uint64_t(count));
+	}
 	::lseek(file->descriptor, position + off_t(count), SEEK_SET);
 	call.ret(1);
 }
@@ -482,17 +489,31 @@ static void write_beside(NativeObjects &objects, ApiCall &call)
 	const auto file = plain_file(objects, call);
 	if (!file->writable())
 		throw ApiNeedsTurn{};
+	const bool has_overlapped = call[4] != 0;
+	const uint64_t offset = has_overlapped ? call.load<uint64_t>(call[4] + 2 * call.pointer_width()) : 0;
 	const auto bytes = call.read(call[1], call.u32(2));
 	// The count is cleared first, as Windows does: once the bytes are written the call cannot be served again, and the count's word is
 	// known to take a store.
-	call.store<uint32_t>(call[3], 0);
+	if (call[3])
+		call.store<uint32_t>(call[3], 0);
 	std::lock_guard lock(file->transfer);
 	ssize_t count;
-	do count = ::write(file->descriptor, bytes.data(), bytes.size()); while (count < 0 && errno == EINTR);
+	if (has_overlapped && offset != UINT64_MAX) {
+		do count = ::pwrite(file->descriptor, bytes.data(), bytes.size(), off_t(offset)); while (count < 0 && errno == EINTR);
+		if (count >= 0)
+			::lseek(file->descriptor, off_t(offset + uint64_t(count)), SEEK_SET);
+	} else {
+		do count = ::write(file->descriptor, bytes.data(), bytes.size()); while (count < 0 && errno == EINTR);
+	}
 	if (count < 0)
 		throw ApiNeedsTurn{};
 	try {
-		call.store<uint32_t>(call[3], uint32_t(count));
+		if (call[3])
+			call.store<uint32_t>(call[3], uint32_t(count));
+		if (has_overlapped) {
+			call.store_pointer(call[4], 0);
+			call.store_pointer(call[4] + call.pointer_width(), uint64_t(count));
+		}
 	} catch (const ApiNeedsTurn &) {
 		// The guest took the count's page away since the store above; the bytes stay written, as they would on Windows.
 	}
@@ -660,7 +681,15 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 	// CreateFileW and CreateFile2 open the same way; each reads its own arguments, the security attributes among them.
 	const auto create_file = [&, resolve, missing](ApiCall &call, const std::u16string &name, uint32_t access, uint32_t disposition, uint32_t flags,
 		uint64_t security) {
-		if (open_pipe_client(context, call, name, access, flags))
+		if (call.alone) {
+			if (NativePaths::device(name) || !paths.resolves_alone(name) || security != 0 ||
+				(flags & (0x04000000U | 0x00200000U)) || name.starts_with(u"\\\\.\\") || name.starts_with(u"\\\\?\\pipe\\") ||
+				name.starts_with(u"\\??\\pipe\\"))
+				throw ApiNeedsTurn{};
+			// Verify TEB LastError is writable beside the turn before mutating filesystem state.
+			call.set_last_error(0);
+		}
+		if (!call.alone && open_pipe_client(context, call, name, access, flags))
 			return;
 		call.ret(invalid_handle);
 		if (disposition < 1 || disposition > 5) {
@@ -1350,9 +1379,11 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(uint32_t(position));
 	});
 	// Byte-range locks map to open-file-description locks, so they conflict between handles the way Windows locks do.
-	const auto lock_range = [file_of](ApiCall &call, int kind, uint64_t offset, uint64_t length, bool wait) {
-		const auto file = file_of(call[0]);
+	const auto lock_range = [&objects, file_of](ApiCall &call, int kind, uint64_t offset, uint64_t length, bool wait) {
+		const auto file = call.alone ? std::dynamic_pointer_cast<FileObject>(objects.object_alone(call[0], 0)) : file_of(call[0]);
 		if (!file) {
+			if (call.alone)
+				throw ApiNeedsTurn{};
 			call.fail(6);
 			return;
 		}
@@ -1360,6 +1391,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		// description, so such a handle locks through one of its own, and where none can be opened an exclusive lock becomes a shared one.
 		int target = file->descriptor;
 		if (const int mode = ::fcntl(target, F_GETFL); mode >= 0 && (mode & O_ACCMODE) == O_RDONLY) {
+			std::lock_guard guard(file->transfer);
 			if (file->lock_descriptor < 0)
 				file->lock_descriptor = ::open(("/proc/self/fd/" + std::to_string(file->descriptor)).c_str(), O_RDWR | O_CLOEXEC);
 			if (file->lock_descriptor >= 0)
@@ -1448,11 +1480,14 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(objects.object_as<PipeObject>(call[0]) ? 3 : ::isatty(file->descriptor) ? 2 : 1);
 	});
 	registry.add("SetEndOfFile", 1, [&, resolve, missing, file_of](ApiCall &call) {
-		const auto file = file_of(call[0]);
+		const auto file = call.alone ? std::dynamic_pointer_cast<FileObject>(objects.object_alone(call[0], 0)) : file_of(call[0]);
 		if (!file || !file->writable()) {
+			if (call.alone)
+				throw ApiNeedsTurn{};
 			call.fail(file ? 5 : 6);
 			return;
 		}
+		std::lock_guard guard(file->transfer);
 		const off_t position = ::lseek(file->descriptor, 0, SEEK_CUR);
 		if (position < 0 || ::ftruncate(file->descriptor, position)) {
 			call.fail(error_of(errno));
@@ -1461,12 +1496,14 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(1);
 	});
 	registry.add("FlushFileBuffers", 1, [&, resolve, missing, file_of](ApiCall &call) {
-		const auto file = file_of(call[0]);
+		const auto file = call.alone ? std::dynamic_pointer_cast<FileObject>(objects.object_alone(call[0], 0)) : file_of(call[0]);
 		if (!file || !file->writable()) {
+			if (call.alone)
+				throw ApiNeedsTurn{};
 			call.fail(file ? 5 : 6);
 			return;
 		}
-		::fsync(file->descriptor);
+		::fdatasync(file->descriptor);
 		call.ret(1);
 	});
 	// Reparse points are the host's symbolic links. FSCTL_SET_REPARSE_POINT makes an empty directory a mount point (a junction) or
@@ -1655,9 +1692,11 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(1);
 	});
 	registry.add("GetFileInformationByHandle", 2, [&, resolve, missing, file_of](ApiCall &call) {
-		const auto file = file_of(call[0]);
+		const auto file = call.alone ? std::dynamic_pointer_cast<FileObject>(objects.object_alone(call[0], 0)) : file_of(call[0]);
 		struct stat metadata{};
 		if (!file || ::fstat(file->descriptor, &metadata)) {
+			if (call.alone)
+				throw ApiNeedsTurn{};
 			call.fail(6);
 			return;
 		}
