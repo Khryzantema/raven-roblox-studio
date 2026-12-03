@@ -47,6 +47,8 @@ public:
 	bool closed = false;
 	// A non-blocking connect is under way: select reports its success as writable and its failure as an exception.
 	bool connecting = false;
+	// Preserves a host SO_ERROR consumed internally (e.g. by WSAEventSelect polling) until guest getsockopt(SO_ERROR) reads it.
+	int pending_so_error = 0;
 	// A stream socket seen connected or listening. Before that it reports no network event, as on Windows; the host would call a
 	// socket that never connected writable and hung up.
 	bool established = false;
@@ -667,6 +669,7 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 			std::fprintf(stderr, "raven: socket %llx connects to %s:%u\n", (unsigned long long)call[0], text, unsigned(ntohs(target->sin_port)));
 		}
 		if (::connect(socket->descriptor, reinterpret_cast<const sockaddr *>(address.data()), socklen_t(address.size())) == 0) {
+			socket->pending_so_error = 0;
 			call.ret(0);
 			return;
 		}
@@ -675,6 +678,7 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 			return;
 		}
 		if (socket->guest_nonblocking) {
+			socket->pending_so_error = 0;
 			socket->connecting = true;
 			fail(call, wsaewouldblock);
 			return;
@@ -2113,8 +2117,11 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 			fail(call, wsa_error(errno));
 			return;
 		}
-		if (option->level == SOL_SOCKET && option->name == SO_ERROR)
-			value = int(value ? wsa_error(value) : 0);
+		if (option->level == SOL_SOCKET && option->name == SO_ERROR) {
+			const int saved = std::exchange(socket->pending_so_error, 0);
+			const int effective = value ? value : saved;
+			value = int(effective ? wsa_error(effective) : 0);
+		}
 		const uint32_t capacity = call.load<uint32_t>(call[4]);
 		if (capacity < 4) {
 			fail(call, wsaefault);
@@ -2188,6 +2195,8 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 			int error = 0;
 			socklen_t length = sizeof(error);
 			::getsockopt(socket.descriptor, SOL_SOCKET, SO_ERROR, &error, &length);
+			if (error)
+				socket.pending_so_error = error;
 			record(fd_connect, 4, error ? int32_t(wsa_error(error)) : 0);
 			if (error) {
 				record(fd_close, 5, int32_t(wsa_error(error)));
@@ -2562,11 +2571,11 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 				const auto revents = entries[position++].revents;
 				const auto socket = socket_of(item.handle);
 				const bool connecting = socket && socket->connecting;
-				const bool failed = (revents & (POLLERR | POLLHUP)) != 0;
+				const bool failed = (revents & (POLLERR | POLLHUP)) != 0 || (socket && socket->pending_so_error != 0);
 				bool hit;
-				if (connecting && kind == 1) {
+				if ((connecting || (socket && socket->pending_so_error != 0)) && kind == 1) {
 					hit = (revents & POLLOUT) != 0 && !failed;
-				} else if (connecting && kind == 2) {
+				} else if ((connecting || (socket && socket->pending_so_error != 0)) && kind == 2) {
 					hit = failed;
 				} else {
 					hit = kind == 0 ? (revents & (POLLIN | POLLHUP | POLLERR)) != 0 : kind == 1 ? (revents & (POLLOUT | POLLERR)) != 0 : (revents & POLLPRI) != 0;
@@ -2654,17 +2663,19 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 		for (size_t index = 0; index < entries.size(); ++index) {
 			const auto &entry = entries[index];
 			const short got = found[index].revents;
+			const auto socket = entry.descriptor >= 0 ? socket_of(entry.handle) : nullptr;
+			const bool connect_failed = socket && (socket->connecting || socket->pending_so_error != 0) &&
+				((got & (POLLERR | POLLHUP)) != 0 || socket->pending_so_error != 0);
 			uint16_t result = 0;
 			if (entry.descriptor == -2)
 				result = invalid;
 			if (got & POLLIN) result |= entry.asked & (read_normal | read_band);
 			if (got & POLLPRI) result |= priority & entry.asked;
-			if (got & POLLOUT) result |= entry.asked & (write_normal | write_band);
-			if (got & POLLERR) result |= error;
+			if ((got & POLLOUT) && !connect_failed) result |= entry.asked & (write_normal | write_band);
+			if ((got & POLLERR) || connect_failed) result |= error;
 			if (got & POLLHUP) result |= hangup;
-			if ((got & POLLOUT) && !(got & POLLERR))
-				if (const auto socket = socket_of(entry.handle); socket && socket->connecting)
-					socket->connecting = false;
+			if (socket && socket->connecting && (got & (POLLOUT | POLLERR | POLLHUP)))
+				socket->connecting = false;
 			call.store<uint16_t>(call[0] + index * stride + width + 2, result);
 			total += result != 0;
 		}
