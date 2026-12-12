@@ -933,6 +933,19 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		if (transfer_pipe(context, call, false))
 			return;
+		if (!file_of(call[0])) {
+			const auto bytes = call.read(call[1], std::min<uint32_t>(call.u32(2), 1 << 20));
+			const auto result = objects.write_file(call[0], bytes);
+			if (!result.status) {
+				if (call[3]) call.store<uint32_t>(call[3], uint32_t(result.value));
+				if (call[4]) {
+					call.store_pointer(call[4], 0);
+					call.store_pointer(call[4] + call.pointer_width(), result.value);
+				}
+				call.ret(1);
+				return;
+			}
+		}
 		const auto file = file_of(call[0]);
 		if (!file || file->directory || !file->writable()) {
 			call.fail(file ? 5 : 6);

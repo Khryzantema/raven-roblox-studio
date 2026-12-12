@@ -2571,11 +2571,14 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 				const auto revents = entries[position++].revents;
 				const auto socket = socket_of(item.handle);
 				const bool connecting = socket && socket->connecting;
-				const bool failed = (revents & (POLLERR | POLLHUP)) != 0 || (socket && socket->pending_so_error != 0);
+				const bool pending_err = socket && socket->pending_so_error != 0;
+				const bool failed = (revents & (POLLERR | POLLHUP)) != 0 || pending_err;
 				bool hit;
-				if ((connecting || (socket && socket->pending_so_error != 0)) && kind == 1) {
+				if ((connecting || pending_err) && kind == 0) {
+					hit = false;
+				} else if ((connecting || pending_err) && kind == 1) {
 					hit = (revents & POLLOUT) != 0 && !failed;
-				} else if ((connecting || (socket && socket->pending_so_error != 0)) && kind == 2) {
+				} else if ((connecting || pending_err) && kind == 2) {
 					hit = failed;
 				} else {
 					hit = kind == 0 ? (revents & (POLLIN | POLLHUP | POLLERR)) != 0 : kind == 1 ? (revents & (POLLOUT | POLLERR)) != 0 : (revents & POLLPRI) != 0;
@@ -2801,8 +2804,20 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 			call.fail(wsaenobufs, wsaenobufs);
 			return;
 		}
+		std::vector<const addrinfo *> ordered;
+		for (const auto *entry = found; entry; entry = entry->ai_next)
+			ordered.push_back(entry);
+		if (call[0]) {
+			std::string lower_node = node;
+			for (char &ch : lower_node)
+				ch = char(std::tolower(static_cast<unsigned char>(ch)));
+			if (lower_node == "localhost")
+				std::stable_sort(ordered.begin(), ordered.end(), [](const addrinfo *a, const addrinfo *b) {
+					return (a->ai_family == AF_INET) > (b->ai_family == AF_INET);
+				});
+		}
 		uint64_t cursor = block, previous = 0;
-		for (const auto *entry = found; entry; entry = entry->ai_next) {
+		for (const auto *entry : ordered) {
 			const uint64_t self = cursor, address = self + record, canonical = address + 32;
 			cursor = canonical + (entry->ai_canonname ? (std::strlen(entry->ai_canonname) + 1) * (wide ? 2 : 1) : 0);
 			call.store<int32_t>(self, entry->ai_flags);

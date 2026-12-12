@@ -1731,10 +1731,26 @@ void NativeWindows::receive(const DesktopEvent &event)
 			target=pointer_child(event.window,int32_t(x),int32_t(y));
 		if (!target || !objects.window_visible(target)) target=focus;
 		if (!target || !std::as_const(objects).window(target)) return;
-		const auto delta=uint64_t(uint16_t(int16_t(int32_t(event.message))));
-		if (raw_mouse.registered) raw_mouse_input(0,0,event.wparam ? 0x800 : 0x400,int16_t(int32_t(event.message)));
-		if (!event.wparam) direct_input_change(RAVEN_INPUT_AXIS,2,int16_t(int32_t(event.message)));
-		queue({target,(delta<<16)|mouse_buttons|keyboard_map.mouse_modifiers(),uint16_t(x)|(uint64_t(uint16_t(y))<<16),event.wparam ? 0x20eU : 0x20aU,message_time(),int32_t(x),int32_t(y)},4);
+		const int32_t step=int16_t(int32_t(event.message));
+		const auto delta=uint64_t(uint16_t(int16_t(step)));
+		if (raw_mouse.registered) raw_mouse_input(0,0,event.wparam ? 0x800 : 0x400,int16_t(step));
+		if (!event.wparam) direct_input_change(RAVEN_INPUT_AXIS,2,int16_t(step));
+		const uint32_t wheel_msg=event.wparam ? 0x20eU : 0x20aU;
+		const uint64_t modifiers=mouse_buttons|keyboard_map.mouse_modifiers();
+		const uint64_t pos=uint16_t(x)|(uint64_t(uint16_t(y))<<16);
+		if (!messages.empty() && messages.back().message==wheel_msg && messages.back().window==target &&
+			(messages.back().wparam & 0xffffU)==modifiers) {
+			const int32_t prev=int16_t(uint16_t(messages.back().wparam>>16));
+			const int32_t combined=std::clamp<int32_t>(prev+step,INT16_MIN,INT16_MAX);
+			messages.back().wparam=(uint64_t(uint16_t(int16_t(combined)))<<16)|modifiers;
+			messages.back().lparam=pos;
+			messages.back().time=message_time();
+			messages.back().x=int32_t(x);
+			messages.back().y=int32_t(y);
+			queue_changed(messages.back().thread,4);
+			return;
+		}
+		queue({target,(delta<<16)|modifiers,pos,wheel_msg,message_time(),int32_t(x),int32_t(y)},4);
 		return;
 	}
 	if (event.x<INT16_MIN || event.x>INT16_MAX || event.y<INT16_MIN || event.y>INT16_MAX)
@@ -1987,6 +2003,7 @@ uint64_t NativeWindows::retrieve(std::span<const uint64_t> args,bool blocking,
 	if (flags & ~0x1dff0003U) throw uint32_t(87);
 	const auto kinds=flags>>16 ? flags>>16 : 0x1dffU;
 	const auto seen=(kinds | 8U) & ((minimum || maximum || (flags>>16)) ? ~0x100U : UINT32_MAX);
+	if (alone && (!dirty_roots.empty() || focus_leaving)) throw ApiNeedsTurn{};
 	flush_dirty();
 	const auto me=environment.thread_id();
 	const auto matches=[&](const Message &message) {

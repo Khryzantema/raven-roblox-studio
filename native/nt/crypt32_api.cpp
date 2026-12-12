@@ -1313,6 +1313,13 @@ void register_crypt32_api(ApiRegistry &registry, KernelContext &context)
 		call.write(call[2], value);
 		call.ret(1);
 	});
+	registry.add("CertSetCertificateContextProperty", 4, [](ApiCall &call) {
+		if (!call[0]) {
+			call.fail(error_invalid_parameter);
+			return;
+		}
+		call.ret(1);
+	});
 	// Security catalogs: a context hashes files as the catalogs index them. No catalog is installed, so a lookup by hash finds none and a
 	// program falls back to the file's own signature.
 	const auto acquire_catalogs = [&context](ApiCall &call, bool sha256) {
